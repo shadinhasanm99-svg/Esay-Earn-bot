@@ -20,6 +20,18 @@ YouTube, TikTok, Facebook বা Instagram ভিডিওর লিংক প�
   * ডাউনলোড না হলে অ্যাডমিনকে আসল এররটা দেখানো হয়,
     যাতে কারণটা বোঝা যায়।
 
+অ্যাডমিন কমান্ড (শুধু অ্যাডমিনের জন্য, সাধারণ ইউজার দেখবে না):
+  * /broadcast <লেখা> — সব ইউজারকে মেসেজ পাঠাও
+  * /users — মোট ইউজার কত, তালিকা দেখো
+  * /exportusers — ইউজার ID-এর লিস্ট ফাইল আকারে নাও
+  * /importusers — ইউজার লিস্ট ফাইল থেকে ফিরিয়ে আনো
+    (ফাইলটায় রিপ্লাই দিয়ে /importusers লিখো, অথবা ফাইল
+    পাঠানোর সময় ক্যাপশনে /importusers লিখো)
+  * /stats — মোট ডাউনলোড + মোট ইউজার দেখো
+  ইউজারের তালিকা bot_data.db ফাইলে থাকে — Render free-তে
+  restart/redeploy হলে ফাইলটা মুছে যেতে পারে, তাই মাঝে মাঝে
+  /exportusers দিয়ে ব্যাকআপ নিয়ে রাখো।
+
 Render FREE Web Service-এ চলে: $PORT-এ Flask health server।
 
 ================ SETUP গাইড (এই ফাইলের ভেতরেই সব আছে) ================
@@ -68,9 +80,11 @@ import logging
 import os
 import re
 import shutil
+import sqlite3
 import tempfile
 import threading
 import uuid
+from datetime import datetime
 
 try:
     import yt_dlp
@@ -121,6 +135,81 @@ MAIN_MENU = ReplyKeyboardMarkup(
     [[KeyboardButton("📥 ভিডিও ডাউনলোড")]],
     resize_keyboard=True,
 )
+
+
+# ---------------- ইউজার তালিকা (অ্যাডমিন কমান্ডের জন্য) ----------------
+# বট যারা ব্যবহার করে, তাদের ID bot_data.db-তে থাকে — /broadcast,
+# /users, /exportusers এটাই ব্যবহার করে। Render free-তে
+# restart/redeploy হলে ফাইলটা মুছে যেতে পারে, তাই /exportusers
+# দিয়ে ব্যাকআপ রাখো, /importusers দিয়ে ফিরিয়ে আনো।
+DB_PATH = os.environ.get("DB_PATH", "bot_data.db")
+
+
+def init_db():
+    conn = sqlite3.connect(DB_PATH)
+    try:
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS users ("
+            "user_id INTEGER PRIMARY KEY, "
+            "username TEXT, first_name TEXT, joined_at TEXT)"
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def track_user(user):
+    if user is None:
+        return
+    conn = sqlite3.connect(DB_PATH)
+    try:
+        conn.execute(
+            "INSERT INTO users (user_id, username, first_name, joined_at) "
+            "VALUES (?, ?, ?, ?) "
+            "ON CONFLICT(user_id) DO UPDATE SET "
+            "username=excluded.username, first_name=excluded.first_name",
+            (
+                user.id,
+                user.username or "",
+                user.first_name or "",
+                datetime.now().isoformat(timespec="seconds"),
+            ),
+        )
+        conn.commit()
+    except Exception as exc:
+        logger.warning("track_user failed: %s", exc)
+    finally:
+        conn.close()
+
+
+def get_all_user_ids():
+    conn = sqlite3.connect(DB_PATH)
+    try:
+        rows = conn.execute("SELECT user_id FROM users ORDER BY user_id").fetchall()
+        return [row[0] for row in rows]
+    finally:
+        conn.close()
+
+
+def get_user_count():
+    conn = sqlite3.connect(DB_PATH)
+    try:
+        row = conn.execute("SELECT COUNT(*) FROM users").fetchone()
+        return row[0] if row else 0
+    finally:
+        conn.close()
+
+
+def get_recent_users(limit=20):
+    conn = sqlite3.connect(DB_PATH)
+    try:
+        return conn.execute(
+            "SELECT user_id, username, first_name FROM users "
+            "ORDER BY joined_at DESC, user_id DESC LIMIT ?",
+            (limit,),
+        ).fetchall()
+    finally:
+        conn.close()
 
 
 def admin_id_int():
@@ -367,6 +456,7 @@ def start_health_server():
 # ---------------- Handlers ----------------
 
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    track_user(update.effective_user)
     context.user_data.clear()
     await update.message.reply_text(welcome_text(), reply_markup=MAIN_MENU)
 
@@ -377,6 +467,7 @@ async def menu_video(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    track_user(update.effective_user)
     text = (update.message.text or "").strip()
     if text == "📥 ভিডিও ডাউনলোড":
         await menu_video(update, context)
@@ -393,6 +484,7 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 async def handle_photo(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    track_user(update.effective_user)
     await update.message.reply_text(
         "📥 এই বট শুধু ভিডিও ডাউনলোড করে — ভিডিওর লিংক পাঠাও।",
         reply_markup=MAIN_MENU,
@@ -407,8 +499,131 @@ async def cmd_stats(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
     await update.message.reply_text(
         f"📊 {BOT_NAME} — Stats\n\n"
+        f"👥 মোট ইউজার: {get_user_count()}\n"
         f"📥 মোট ভিডিও ডাউনলোড হয়েছে: {_total_downloads}"
     )
+
+
+async def cmd_broadcast(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not is_admin(update.message.from_user.id):
+        await update.message.reply_text("❌ শুধু অ্যাডমিন এই কমান্ড ব্যবহার করতে পারবে।")
+        return
+    text = " ".join(context.args).strip()
+    if not text:
+        await update.message.reply_text(
+            "ব্যবহার: /broadcast <মেসেজ>\nযেমন: /broadcast সবাইকে জানানো যাচ্ছে, বটে নতুন আপডেট এসেছে!"
+        )
+        return
+    user_ids = get_all_user_ids()
+    if not user_ids:
+        await update.message.reply_text("❌ এখনো কোনো ইউজার নেই — কেউ বট ব্যবহার করেনি।")
+        return
+    sent = 0
+    failed = 0
+    for user_id in user_ids:
+        try:
+            await context.bot.send_message(chat_id=user_id, text=text)
+            sent += 1
+        except Exception as exc:
+            failed += 1
+            logger.warning("Broadcast to %s failed: %s", user_id, exc)
+    await update.message.reply_text(
+        f"📣 Broadcast শেষ।\n\n✅ পাঠানো হয়েছে: {sent} জনকে\n❌ যায়নি: {failed} জনকে"
+    )
+
+
+async def cmd_users(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not is_admin(update.message.from_user.id):
+        await update.message.reply_text("❌ শুধু অ্যাডমিন এই কমান্ড ব্যবহার করতে পারবে।")
+        return
+    total = get_user_count()
+    if total == 0:
+        await update.message.reply_text("❌ এখনো কোনো ইউজার নেই — কেউ বট ব্যবহার করেনি।")
+        return
+    lines = [f"👥 মোট ইউজার: {total}\n", "সাম্প্রতিক ইউজার:"]
+    for user_id, username, first_name in get_recent_users(20):
+        name = f"@{username}" if username else (first_name or "")
+        lines.append(f"<code>{user_id}</code> {esc(name)}")
+    await update.message.reply_text("\n".join(lines), parse_mode="HTML")
+
+
+async def cmd_exportusers(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not is_admin(update.message.from_user.id):
+        await update.message.reply_text("❌ শুধু অ্যাডমিন এই কমান্ড ব্যবহার করতে পারবে।")
+        return
+    user_ids = get_all_user_ids()
+    if not user_ids:
+        await update.message.reply_text("❌ এখনো কোনো ইউজার নেই — এক্সপোর্ট করার মতো কিছু নেই।")
+        return
+    tmp_path = os.path.join(tempfile.gettempdir(), "video_bot_users.txt")
+    with open(tmp_path, "w", encoding="utf-8") as f:
+        f.write("\n".join(str(uid) for uid in user_ids))
+    try:
+        with open(tmp_path, "rb") as doc:
+            await update.message.reply_document(
+                document=doc,
+                filename="video_bot_users.txt",
+                caption=f"👥 মোট ইউজার: {len(user_ids)}",
+            )
+    finally:
+        try:
+            os.remove(tmp_path)
+        except OSError:
+            pass
+
+
+async def cmd_importusers(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not is_admin(update.message.from_user.id):
+        await update.message.reply_text("❌ শুধু অ্যাডমিন এই কমান্ড ব্যবহার করতে পারবে।")
+        return
+    doc = None
+    reply = update.message.reply_to_message
+    if reply is not None and reply.document is not None:
+        doc = reply.document
+    elif update.message.document is not None:
+        doc = update.message.document
+    if doc is None:
+        await update.message.reply_text(
+            "ব্যবহার: ইউজার লিস্টের .txt ফাইলটায় রিপ্লাই দিয়ে /importusers লিখো, "
+            "অথবা ফাইলটা পাঠানোর সময় ক্যাপশনে /importusers লিখো।"
+        )
+        return
+    tmp_path = os.path.join(
+        tempfile.gettempdir(), f"import_users_{doc.file_unique_id}.txt"
+    )
+    try:
+        tg_file = await doc.get_file()
+        await tg_file.download_to_drive(tmp_path)
+        ids = []
+        with open(tmp_path, "r", encoding="utf-8", errors="ignore") as f:
+            for line in f:
+                line = line.strip()
+                if line.isdigit():
+                    ids.append(int(line))
+        conn = sqlite3.connect(DB_PATH)
+        try:
+            conn.executemany(
+                "INSERT OR IGNORE INTO users (user_id) VALUES (?)",
+                [(uid,) for uid in ids],
+            )
+            imported = conn.total_changes
+            conn.commit()
+        finally:
+            conn.close()
+        await update.message.reply_text(
+            f"✅ {imported} জন নতুন ইউজার যোগ হয়েছে।\n"
+            f"👥 মোট ইউজার এখন: {get_user_count()}"
+        )
+    except Exception as exc:
+        logger.warning("importusers failed: %s", exc)
+        await update.message.reply_text(
+            "❌ ফাইলটা পড়া যায়নি — .txt ফাইল ঠিক আছে কি না দেখো।"
+        )
+    finally:
+        try:
+            os.remove(tmp_path)
+        except OSError:
+            pass
 
 
 # ---------------- Main ----------------
@@ -418,9 +633,14 @@ def main():
         logger.error("BOT_TOKEN সেট করা নেই! Render env-এ BOT_TOKEN দিন।")
         raise SystemExit(1)
     start_health_server()
+    init_db()
     application = ApplicationBuilder().token(BOT_TOKEN).build()
     application.add_handler(CommandHandler("start", start))
     application.add_handler(CommandHandler("stats", cmd_stats))
+    application.add_handler(CommandHandler("broadcast", cmd_broadcast))
+    application.add_handler(CommandHandler("users", cmd_users))
+    application.add_handler(CommandHandler("exportusers", cmd_exportusers))
+    application.add_handler(CommandHandler("importusers", cmd_importusers))
     application.add_handler(MessageHandler(filters.PHOTO, handle_photo))
     application.add_handler(
         MessageHandler(filters.TEXT & ~filters.COMMAND, handle_text)
