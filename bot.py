@@ -17,6 +17,8 @@ YouTube, TikTok, Facebook বা Instagram ভিডিওর লিংক প�
   * YouTube সার্ভার-IP থেকে ডাউনলোড আটকে দেয় বলে Android
     player client ব্যবহার করা হয় (পরীক্ষা করে দেখা)।
   * Instagram-এর কিছু ভিডিও লগইন ছাড়া ডাউনলোড হয় না।
+  * ডাউনলোড না হলে অ্যাডমিনকে আসল এররটা দেখানো হয়,
+    যাতে কারণটা বোঝা যায়।
 
 Render FREE Web Service-এ চলে: $PORT-এ Flask health server।
 
@@ -203,11 +205,11 @@ def download_video(url):
     except yt_dlp.utils.DownloadError as exc:
         shutil.rmtree(tmpdir, ignore_errors=True)
         logger.warning("Video download failed: %s", exc)
-        return None, None, None, "download_error"
+        return None, None, None, "download_error|" + str(exc)[:300]
     except Exception as exc:
         shutil.rmtree(tmpdir, ignore_errors=True)
         logger.warning("Video download failed: %s", exc)
-        return None, None, None, "network"
+        return None, None, None, "network|" + str(exc)[:300]
 
 
 def upload_to_tmpfiles(path):
@@ -268,24 +270,29 @@ async def download_and_send_video(update, context, url):
         )
         tmpdir, path, title, error = await asyncio.to_thread(download_video, url)
         if error:
-            if error == "no_ytdlp":
+            code, _, detail = error.partition("|")
+            if code == "no_ytdlp":
                 text = (
                     "❌ ভিডিও ডাউনলোড এখনো চালু হয়নি — requirements.txt-এ "
                     "yt-dlp যোগ করে আবার deploy করতে হবে।"
                 )
-            elif error == "too_big":
+            elif code == "too_big":
                 text = (
                     "❌ ভিডিওটা ১০০ MB-এর বেশি বড় — এত বড় ভিডিও "
                     "ডাউনলোড করা যাবে না। ছোট ভিডিওর লিংক পাঠাও।"
                 )
-            elif error == "download_error":
+            elif code == "download_error":
                 text = (
                     "❌ এই ভিডিওটা ডাউনলোড করা যায়নি — লিংকটা ঠিক আছে কি না "
                     "দেখো, অথবা সাইটটা সার্ভার থেকে ডাউনলোড আটকে দিয়েছে। "
                     "পরে আবার চেষ্টা করো।"
                 )
+                if detail and is_admin(update.effective_user.id):
+                    text += f"\n\nএরর: {detail}"
             else:
                 text = "❌ ভিডিও ডাউনলোড করা যায়নি — একটু পরে আবার চেষ্টা করো।"
+                if detail and is_admin(update.effective_user.id):
+                    text += f"\n\nএরর: {detail}"
             await status_msg.edit_text(text)
             return
         size = os.path.getsize(path)
