@@ -182,8 +182,11 @@ def download_video(url):
         "retries": 2,
         "restrictfilenames": True,
         # YouTube সার্ভার-IP থেকে ডাউনলোড আটকে দেয়; Android client
-        # ব্যবহার করলে সাধারণত আটকায় না (পরীক্ষা করে দেখা)।
-        "extractor_args": {"youtube": {"player_client": ["android"]}},
+        # ব্যবহার করলে সাধারণত আটকায় না। একটা client না চললে
+        # yt-dlp পরেরটা চেষ্টা করে — তাই তিনটা client দেওয়া থাকে
+        # (android → ios → web)। একটাও না চললে YouTube-এর বট-চেক
+        # আটকেছে বলে ধরে নিতে হবে।
+        "extractor_args": {"youtube": {"player_client": ["android", "ios", "web"]}},
     }
     try:
         with yt_dlp.YoutubeDL(ydl_opts) as ydl:
