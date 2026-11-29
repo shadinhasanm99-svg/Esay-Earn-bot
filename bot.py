@@ -167,7 +167,11 @@ def download_video(url):
     tmpdir = tempfile.mkdtemp(prefix="vid_")
     ydl_opts = {
         # একটাই ফাইলে MP4 — ffmpeg ছাড়াই চলে (Render free-তে ffmpeg নেই)।
-        "format": "b[ext=mp4][filesize<99M]/b[filesize<99M]/18",
+        # filesize ফিল্টার দেওয়া যাবে না: Facebook-এর sd/hd ফরম্যাটের
+        # সাইজ জানা থাকে না, ফিল্টার দিলে "format not available" হয়।
+        # আর 18 নম্বর ফরম্যাট শুধু YouTube-এ থাকে। সাইজের সীমা
+        # (১০০ MB) ডাউনলোডের পর ফাইলের সাইজ দেখে ধরা হয়।
+        "format": "b[ext=mp4]/b",
         "outtmpl": os.path.join(tmpdir, "%(title).80s.%(ext)s"),
         "noplaylist": True,
         "quiet": True,
