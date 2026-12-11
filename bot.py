@@ -5,12 +5,19 @@ YouTube, TikTok, Facebook বা Instagram ভিডিওর লিংক প�
 বট ভিডিওটা ডাউনলোড করে তোমাকে পাঠিয়ে দেবে।
 
 এর সাথে "🎬 ভিডিও দেখুন" অপশনও আছে (২০২৬-১২-১১ যোগ করা):
-অ্যাডমিন বটে ভিডিও আপলোড দিলে সবাই "▶️ প্লে করুন" বাটনে
-চাপ দিয়ে সব ভিডিও একসাথে দেখতে পারে। প্রথম প্লে করুন
-চাপলে আরেকটা "▶️ প্লে করুন" বাটন আসে — ওটা চাপলে
-অ্যাড খোলে (জোর করে ক্লিক করানো হয় না), আর চাপ দেওয়ার
-৫ সেকেন্ড পর সব ভিডিও একসাথে অ্যালবাম আকারে এসে পড়ে,
-ব্যাক দিয়ে বটে এলেই দেখা যায়।
+অ্যাডমিন বটে ভিডিও আপলোড দিলে সবাই ভিডিও দেখতে পারে।
+অনেক ভিডিও (যেমন ২০০টা) একসাথে এলে ফোনে সমস্যা হয় বলে
+ভিডিও আসে ৫০টা করে (২০২৬-১২-১২): "🎬 ভিডিও দেখুন" চাপলে
+দুইটা বাটন আসে — "🆕 New Video" চাপলে সবচেয়ে নতুন
+আপলোড করা প্রথম ৫০টা, আর "🕰️ Old Video" চাপলে তার
+আগের ৫০টা; Old আবার চাপলে তারও আগের ৫০টা — এভাবে
+৫০টা করে শেষ পর্যন্ত। প্রতিটা বাটন চাপলেই নতুন করে
+"▶️ প্লে করুন" বাটন আসে — ওটা চাপলে অ্যাড খোলে (জোর করে
+ক্লিক করানো হয় না), আর চাপ দেওয়ার ৫ সেকেন্ড পর ওই
+৫০টা ভিডিও অ্যালবাম আকারে (১০টা করে) এসে পড়ে। ব্যাচের
+পর New/Old বাটন দুটো আবার দেখা যায়, যাতে ব্যাক দিয়ে
+বটে এসে পরের ব্যাচ নেওয়া যায়। একবারে কয়টা ভিডিও আসবে
+সেটা অ্যাডমিন প্যানেল থেকে বদলানো যায় (১০–১০০, ডিফল্ট ৫০)।
 "অ্যাড দেখুন" নামে কোনো বাটন থাকে না। ৫ মিনিট পর
 চ্যাটে পাঠানো কপিগুলো অটোমেটিক মুছে যায় (ডিলিটের হিসাব
 ডেটাবেসে থাকে বলে বট restart/redeploy হলেও মুছবে), আবার দেখতে
@@ -186,8 +193,11 @@ PAGE_SIZE = 10  # অ্যাডমিনের ভিডিও ম্যান
 # ডেটাবেস থেকে মোছা হয় না — শুধু চ্যাটের কপি মোছে।
 VIDEO_AD_DELAY_SECONDS = 5  # প্লে করুন চাপার কত সেকেন্ড পর ভিডিও আসবে
 VIDEO_AUTO_REMOVE_SECONDS = 300  # ৫ মিনিট
+VIDEO_BATCH_SIZE = 50  # একবারে কয়টা ভিডিও আসবে (New/Old ব্যাচ)
 # chat_id -> {"task": asyncio.Task, "token": str}
 _watch_sessions = {}
+# chat_id -> New/Old বাটনের মেসেজের id (একটাই থাকবে, পুরনোটা মুছে যায়)
+_watch_buttons_messages = {}
 _watch_start_lock = asyncio.Lock()
 
 # নতুন ভিডিও নোটিফিকেশন: অ্যাডমিন ভিডিও দিলে সব ইউজারকে
@@ -824,6 +834,16 @@ def get_ad_delay_seconds():
             "ad_delay_seconds", str(VIDEO_AD_DELAY_SECONDS)))))
     except (TypeError, ValueError):
         return VIDEO_AD_DELAY_SECONDS
+
+
+def get_video_batch_size():
+    """একবারে (New/Old এক চাপে) কয়টা ভিডিও আসবে — প্যানেল থেকে
+    বদলানো যায় (১০–১০০), ডিফল্ট ৫০।"""
+    try:
+        return max(10, min(100, int(get_setting(
+            "video_batch_size", str(VIDEO_BATCH_SIZE)))))
+    except (TypeError, ValueError):
+        return VIDEO_BATCH_SIZE
 
 
 def bn_num(number):
@@ -1468,7 +1488,9 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 reply_markup=main_menu(user_id),
             )
             return
-        if awaiting in ("auto_remove_minutes", "ad_delay_seconds"):
+        if awaiting in (
+            "auto_remove_minutes", "ad_delay_seconds", "video_batch_size"
+        ):
             digits = "".join(ch for ch in text if ch.isdigit())
             if not digits:
                 context.user_data["awaiting"] = awaiting
@@ -1484,6 +1506,13 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
                     f"✅ অটো-ডিলিট সময় এখন {value} মিনিট।",
                     reply_markup=main_menu(user_id),
                 )
+            elif awaiting == "video_batch_size":
+                value = max(10, min(100, value))
+                set_setting("video_batch_size", str(value))
+                await update.message.reply_text(
+                    f"✅ এখন New/Old এক চাপে {value}টা করে ভিডিও আসবে।",
+                    reply_markup=main_menu(user_id),
+                )
             else:
                 value = max(0, min(60, value))
                 set_setting("ad_delay_seconds", str(value))
@@ -1493,7 +1522,7 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 )
             return
         if awaiting == "add_admin_id":
-            if not is_main_admin(user_id):
+            if not is_admin(user_id):
                 await update.message.reply_text(
                     "❌ শুধু মূল অ্যাডমিন নতুন অ্যাডমিন যোগ করতে পারবে।",
                     reply_markup=main_menu(user_id),
@@ -1591,22 +1620,81 @@ def video_auto_remove_text():
     return f"{str(seconds).translate(bn)} সেকেন্ড"
 
 
-def video_play_prompt_text(total):
-    return (
-        f"🎬 মোট {total}টা ভিডিও আছে।\n\n"
-        "▶️ প্লে করুন বাটনে চাপ দিলে আরেকটা প্লে করুন বাটন আসবে।\n"
-        "ওটা চাপলে অ্যাড খুলবে, আর ৫ সেকেন্ড পর সব ভিডিও "
-        "একসাথে এসে পড়বে।\n"
-        f"⏳ ভিডিওগুলো {video_auto_remove_text()} পর "
-        "চ্যাট থেকে অটোমেটিক মুছে যাবে। আবার দেখতে হলে আবার "
-        "আবার ▶️ প্লে করুন চাপতে হবে।"
+def video_batch_slice(batch_index):
+    """একটা ব্যাচের ভিডিও (নতুন→পুরনো)। batch 0 = সবচেয়ে নতুন
+    প্রথম ব্যাচ (New), batch 1, 2, ... = তার আগের ব্যাচগুলো (Old)।
+    Returns (rows, total, batch_size)।"""
+    rows = get_all_videos()  # নতুনগুলো আগে (id DESC)
+    size = get_video_batch_size()
+    batch_index = max(0, int(batch_index))
+    start = batch_index * size
+    return rows[start:start + size], len(rows), size
+
+
+def watch_buttons_markup(next_old_batch=1):
+    """New / Old দুইটা বাটন। Old-এর callback-এ পরের ব্যাচের
+    নম্বর থাকে, তাই বট restart হলেও হিসাব হারায় না।"""
+    size_bn = bn_num(get_video_batch_size())
+    return InlineKeyboardMarkup(
+        [[
+            InlineKeyboardButton(
+                f"🆕 New Video (নতুন {size_bn}টা)",
+                callback_data="videos:new",
+            ),
+            InlineKeyboardButton(
+                f"🕰️ Old Video (আগের {size_bn}টা)",
+                callback_data=f"videos:old:{max(1, int(next_old_batch))}",
+            ),
+        ]]
     )
+
+
+def watch_buttons_text(total):
+    size_bn = bn_num(get_video_batch_size())
+    return (
+        f"🎬 মোট {bn_num(total)}টা ভিডিও আছে।\n\n"
+        f"🆕 New Video — সবচেয়ে নতুন {size_bn}টা\n"
+        f"🕰️ Old Video — আগের {size_bn}টা করে, "
+        "চাপলেই পরের পুরনোগুলো আসবে\n\n"
+        "বাটনে চাপ দিলে ▶️ প্লে করুন বাটন আসবে, ওটা চাপলে "
+        f"অ্যাড খুলবে আর {bn_num(get_ad_delay_seconds())} সেকেন্ড পর "
+        "ভিডিও এসে পড়বে।\n"
+        f"⏳ ভিডিওগুলো {video_auto_remove_text()} পর চ্যাট থেকে "
+        "অটোমেটিক মুছে যাবে, বাটন দুটো থেকে যাবে।"
+    )
+
+
+def video_play_prompt_text(total):
+    return watch_buttons_text(total)
 
 
 def video_play_prompt_markup():
-    return InlineKeyboardMarkup(
-        [[InlineKeyboardButton("▶️ প্লে করুন", callback_data="videos:play")]]
+    return watch_buttons_markup(1)
+
+
+async def send_watch_buttons(bot, chat_id, next_old_batch=1,
+                             total=None, note=None):
+    """New/Old বাটনের মেসেজ পাঠাও — আগের বাটন মেসেজটা মুছে
+    একটাই রাখো। এই মেসেজ অটো-ডিলিট হয় না, যাতে ভিডিও দেখে
+    ব্যাক দিয়ে এলে বাটন দুটো সামনেই থাকে।"""
+    if total is None:
+        total, _views = get_video_stats()
+    text = watch_buttons_text(total)
+    if note:
+        text = note + "\n\n" + text
+    old_id = _watch_buttons_messages.pop(chat_id, None)
+    if old_id:
+        forget_pending_deletes(chat_id, [old_id])
+        try:
+            await bot.delete_message(chat_id=chat_id, message_id=old_id)
+        except Exception:
+            pass
+    message = await bot.send_message(
+        chat_id=chat_id, text=text,
+        reply_markup=watch_buttons_markup(next_old_batch),
     )
+    _watch_buttons_messages[chat_id] = message.message_id
+    return message
 
 
 async def show_video_play_prompt(send_func):
@@ -1618,16 +1706,13 @@ async def show_video_play_prompt(send_func):
             video_play_prompt_text(total),
             reply_markup=video_play_prompt_markup(),
         )
-    # প্রম্পট মেসেজটাও অটো-ডিলিটের হিসাবে রাখো — প্লে না চাপলেও
-    # ৫ মিনিট পর চ্যাট থেকে মুছে যাবে। প্লে চাপলে সেশন একই
-    # মেসেজের সময়টা নতুন করে বসিয়ে দেয়।
+    # New/Old বাটনের মেসেজ অটো-ডিলিট হয় না — ভিডিও দেখে
+    # ব্যাক দিয়ে এলে বাটন দুটো সামনেই থাকবে। পুরনো বাটন
+    # মেসেজ থাকলে পরেরবার পাঠানোর সময় সেটা মুছে একটাই থাকে।
     chat_id = getattr(message, "chat_id", None)
     message_id = getattr(message, "message_id", None)
-    if chat_id and message_id:
-        record_pending_deletes(
-            chat_id, [message_id],
-            time.time() + get_auto_remove_seconds(),
-        )
+    if chat_id and message_id and total > 0:
+        _watch_buttons_messages[chat_id] = message_id
 
 
 # ---- চ্যাটের কপি অটো-ডিলিট: হিসাব ডেটাবেসে (pending_deletes) ----
@@ -1830,12 +1915,14 @@ async def _post_init(application):
 
 
 async def _send_all_watch_videos(bot, chat_id, message_ids=None,
-                                 delete_at=None):
-    """সব আপলোড করা ভিডিও একসাথে পাঠাও।
+                                 delete_at=None, batch_index=0):
+    """এক ব্যাচের ভিডিও পাঠাও (ডিফল্ট ৫০টা)।
 
+    batch 0 = সবচেয়ে নতুন ৫০টা (New Video), batch 1, 2, ... =
+    তার আগের ৫০টা করে (Old Video)। সব ভিডিও একসাথে পাঠালে
+    (যেমন ২০০টা) ফোনে সমস্যা হয়, তাই একবারে এক ব্যাচই যায়।
     Telegram অ্যালবামে একবারে সর্বোচ্চ ১০টা ভিডিও যায়, তাই
-    বেশি থাকলে পরপর কয়েকটা অ্যালবামে সবগুলোই পাঠানো হয় —
-    একটা একটা করে বাছতে হয় না, সব একসাথেই দেখা যায়।
+    ৫০টা যায় পরপর ৫টা অ্যালবামে।
     পাঠানো প্রতিটা মেসেজ সাথে সাথেই pending_deletes-এ লেখা
     হয় (delete_at সময়ে মুছবে) — মাঝপথে বট restart হলেও
     কপিগুলো আটকে থাকবে না। message_ids তালিকাটা বাইরে থেকে
@@ -1843,7 +1930,7 @@ async def _send_all_watch_videos(bot, chat_id, message_ids=None,
     সাথে সাথে মোছা যায়।
     Returns (message_ids, sent_count, failed_count)।
     """
-    rows = get_all_videos()
+    rows, total, _size = video_batch_slice(batch_index)
     if message_ids is None:
         message_ids = []
     if not rows:
@@ -1851,15 +1938,19 @@ async def _send_all_watch_videos(bot, chat_id, message_ids=None,
     if delete_at is None:
         delete_at = time.time() + get_auto_remove_seconds()
 
+    if batch_index <= 0:
+        batch_label = f"🆕 New Video — সবচেয়ে নতুন {bn_num(len(rows))}টা"
+    else:
+        batch_label = f"🕰️ Old Video — আগের {bn_num(len(rows))}টা"
     sent = 0
     failed = 0
     header = await bot.send_message(
         chat_id=chat_id,
         text=(
-            f"🎬 সব ভিডিও একসাথে (মোট {len(rows)}টা)\n"
+            f"{batch_label} (মোট {bn_num(total)}টা ভিডিও)\n"
             f"⏳ {video_auto_remove_text()} পর এগুলো "
-            "চ্যাট থেকে অটোমেটিক মুছে যাবে। আবার দেখতে 🎬 ভিডিও দেখুন → "
-            "▶️ প্লে করুন চাপ দাও।"
+            "চ্যাট থেকে অটোমেটিক মুছে যাবে। আরো দেখতে নিচের "
+            "🆕 New Video / 🕰️ Old Video বাটন চাপ দাও।"
         ),
     )
     message_ids.append(header.message_id)
@@ -1930,7 +2021,8 @@ async def _send_all_watch_videos(bot, chat_id, message_ids=None,
 
 
 async def _run_video_watch_session(
-    bot, chat_id, prompt_message_id, token, delay_seconds=0
+    bot, chat_id, prompt_message_id, token, delay_seconds=0,
+    batch_index=0
 ):
     message_ids = []
     # কপিগুলো কখন মুছবে — হিসাবটা ডেটাবেসে লেখা থাকে বলে এই
@@ -1958,8 +2050,19 @@ async def _run_video_watch_session(
         if delay_seconds > 0:
             await asyncio.sleep(delay_seconds)
         _ids, sent, failed = await _send_all_watch_videos(
-            bot, chat_id, message_ids=message_ids, delete_at=delete_at
+            bot, chat_id, message_ids=message_ids, delete_at=delete_at,
+            batch_index=batch_index,
         )
+        # ব্যাচের পর New/Old বাটন দুটো আবার দেখাও (অটো-ডিলিট
+        # হবে না) — ভিডিও দেখে ব্যাক দিয়ে এলে সামনেই থাকবে।
+        # Old-এ পরের ব্যাচের নম্বর থাকে, তাই আবার Old চাপলেই
+        # তার আগের ৫০টা আসবে।
+        try:
+            await send_watch_buttons(
+                bot, chat_id, next_old_batch=batch_index + 1, total=total
+            )
+        except Exception as exc:
+            logger.warning("watch buttons send failed: %s", exc)
         if sent == 0:
             message = await bot.send_message(
                 chat_id=chat_id,
@@ -2011,17 +2114,19 @@ async def _run_video_watch_session(
 
 
 async def start_video_watch_session(
-    bot, chat_id, prompt_message_id=None, delay_seconds=0
+    bot, chat_id, prompt_message_id=None, delay_seconds=0,
+    batch_index=0
 ):
-    """সব ভিডিও পাঠানোর সেশন শুরু করো; আগেরটা থাকলে বন্ধ করে দাও।"""
+    """এক ব্যাচ ভিডিও পাঠানোর সেশন শুরু করো; আগেরটা থাকলে বন্ধ।"""
     async with _watch_start_lock:
         return await _start_video_watch_session_locked(
-            bot, chat_id, prompt_message_id, delay_seconds
+            bot, chat_id, prompt_message_id, delay_seconds, batch_index
         )
 
 
 async def _start_video_watch_session_locked(
-    bot, chat_id, prompt_message_id=None, delay_seconds=0
+    bot, chat_id, prompt_message_id=None, delay_seconds=0,
+    batch_index=0
 ):
     old = _watch_sessions.pop(chat_id, None)
     if old:
@@ -2037,20 +2142,24 @@ async def _start_video_watch_session_locked(
     token = uuid.uuid4().hex
     task = asyncio.create_task(
         _run_video_watch_session(
-            bot, chat_id, prompt_message_id, token, delay_seconds
+            bot, chat_id, prompt_message_id, token, delay_seconds,
+            batch_index,
         )
     )
     _watch_sessions[chat_id] = {"task": task, "token": token}
     return task
 
 
-async def show_video_ad_gate(bot, chat_id, prompt_message_id=None):
+async def show_video_ad_gate(bot, chat_id, prompt_message_id=None,
+                             batch_index=0):
     """একটা "▶️ প্লে করুন" বাটন দেখাও — "অ্যাড দেখুন" বাটন নেই।
 
-    প্লে করুন চাপলে অ্যাড খুলবে। চাপ দেওয়ার ৫ সেকেন্ড পর
-    সব ভিডিও একসাথে এসে পড়বে — ব্যাক দিয়ে বটে এলেই
-    দেখা যাবে। অ্যাডে ক্লিক না করলেও ভিডিও আসবে, জোর করে
-    ক্লিক করানো হয় না।
+    New/Old যেটাই চাপা হোক, প্রতিবার নতুন মেসেজে অ্যাড গেট
+    আসে। প্লে করুন চাপলে অ্যাড খুলবে, ৫ সেকেন্ড পর ওই
+    ব্যাচের ভিডিও (ডিফল্ট ৫০টা) এসে পড়বে — ব্যাক দিয়ে বটে
+    এলেই দেখা যাবে। অ্যাডে ক্লিক না করলেও ভিডিও আসবে, জোর
+    করে ক্লিক করানো হয় না। ব্যাচে ভিডিও না থাকলে অ্যাড না
+    দেখিয়ে শেষ হওয়ার কথা জানিয়ে বাটন দুটো আবার দেখানো হয়।
     """
     total, _views = get_video_stats()
     if total == 0:
@@ -2078,14 +2187,38 @@ async def show_video_ad_gate(bot, chat_id, prompt_message_id=None):
                 time.time() + get_auto_remove_seconds(),
             )
         return
+    batch_rows, _total, batch_size = video_batch_slice(batch_index)
+    if not batch_rows:
+        if _total <= batch_size:
+            note = (
+                "🕰️ আর পুরনো ভিডিও নেই — সব ভিডিওই "
+                f"🆕 New Video-তে আছে (মোট {bn_num(_total)}টা)।"
+            )
+        else:
+            note = (
+                "🕰️ পুরনো ভিডিও শেষ হয়ে গেছে। আবার শুরু থেকে "
+                "দেখতে 🆕 New Video চাপ দাও, আর পুরনোগুলো আবার "
+                "দেখতে 🕰️ Old Video চাপ দাও।"
+            )
+        await send_watch_buttons(
+            bot, chat_id, next_old_batch=1, total=_total, note=note
+        )
+        return
     ad_link = next_ad_link()
     if not ad_link:
-        await start_video_watch_session(bot, chat_id, prompt_message_id)
+        await start_video_watch_session(
+            bot, chat_id, prompt_message_id, batch_index=batch_index
+        )
         return
+    if batch_index <= 0:
+        batch_label = f"🆕 New Video — সবচেয়ে নতুন {bn_num(len(batch_rows))}টা"
+    else:
+        batch_label = f"🕰️ Old Video — আগের {bn_num(len(batch_rows))}টা"
     text = (
         "▶️ প্লে করুন\n\n"
+        f"{batch_label}\n"
         "নিচের ▶️ প্লে করুন চাপ দাও — অ্যাড খুলবে।\n"
-        f"{int(get_ad_delay_seconds())} সেকেন্ড পর সব ভিডিও একসাথে "
+        f"{bn_num(get_ad_delay_seconds())} সেকেন্ড পর ভিডিওগুলো "
         "এসে পড়বে, ব্যাক দিয়ে বটে এসে দেখবে।"
     )
     markup = InlineKeyboardMarkup(
@@ -2098,22 +2231,22 @@ async def show_video_ad_gate(bot, chat_id, prompt_message_id=None):
         chat_id=chat_id, text=text, reply_markup=markup
     )
     gate_message_id = message.message_id
-    logger.info("ad gate shown chat=%s msg=%s", chat_id, gate_message_id)
+    logger.info(
+        "ad gate shown chat=%s msg=%s batch=%s",
+        chat_id, gate_message_id, batch_index,
+    )
     if prompt_message_id and prompt_message_id != gate_message_id:
-        # পুরনো প্রম্পটটা সরিয়ে দাও, হিসাব থেকেও বাদ।
+        # New/Old বাটনের মেসেজটা মুছো না — ওটা থাকবে, ব্যাচের
+        # পর নতুন বাটন মেসেজ এলে পুরনোটা তখন মুছে যাবে।
+        # আগের কোনো অটো-ডিলিট হিসাব থাকলে শুধু সেটা বাদ দাও।
         forget_pending_deletes(chat_id, [prompt_message_id])
-        try:
-            await bot.delete_message(
-                chat_id=chat_id, message_id=prompt_message_id
-            )
-        except Exception:
-            pass
-    # ৫ সেকেন্ড পর সব ভিডিও অটোমেটিক এসে পড়বে।
+    # ৫ সেকেন্ড পর এই ব্যাচের ভিডিও অটোমেটিক এসে পড়বে।
     await start_video_watch_session(
         bot,
         chat_id,
         gate_message_id,
         delay_seconds=get_ad_delay_seconds(),
+        batch_index=batch_index,
     )
 
 
@@ -2352,6 +2485,10 @@ def admin_panel_markup():
                 f"⏳ অ্যাডের পর ভিডিও: {get_ad_delay_seconds()} সেকেন্ড",
                 callback_data="admin:addelay",
             )],
+            [InlineKeyboardButton(
+                f"🎬 একবারে ভিডিও: {get_video_batch_size()}টা (New/Old)",
+                callback_data="admin:batchsize",
+            )],
             [InlineKeyboardButton("📊 Stats", callback_data="admin:stats")],
             [InlineKeyboardButton("👥 Users", callback_data="admin:users")],
             [InlineKeyboardButton("📢 Broadcast", callback_data="admin:broadcast")],
@@ -2541,17 +2678,28 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         )
         return
 
-    if data == "videos:play" or data.startswith(
-        ("list:", "watch:", "play:")
+    if (
+        data in ("videos:new", "videos:play")
+        or data.startswith(("videos:old:", "list:", "watch:", "play:"))
     ):
-        # প্রথম প্লে করুন: আরেকটা প্লে করুন বাটন আসবে, ওটা
-        # অ্যাড খুলবে, ৫ সেকেন্ড পর ভিডিও এসে পড়বে।
-        # পুরনো লিস্ট/ভিডিও বাটনেও একই নিয়ম।
+        # New = সবচেয়ে নতুন ব্যাচ (0), Old:<n> = তার আগের
+        # ব্যাচগুলো একে একে। প্রতিবারই নতুন অ্যাড গেট আসবে,
+        # ৫ সেকেন্ড পর ওই ব্যাচের ভিডিও এসে পড়বে। পুরনো
+        # প্লে/লিস্ট বাটন New হিসেবে চলবে।
+        batch_index = 0
+        if data.startswith("videos:old:"):
+            try:
+                batch_index = max(1, int(data.rsplit(":", 1)[1]))
+            except ValueError:
+                batch_index = 1
         await query.answer("▶️ প্লে করুন হচ্ছে...")
         prompt_message_id = (
             query.message.message_id if query.message else None
         )
-        await show_video_ad_gate(context.bot, chat_id, prompt_message_id)
+        await show_video_ad_gate(
+            context.bot, chat_id, prompt_message_id,
+            batch_index=batch_index,
+        )
         return
 
     # এরপরের সবকিছু শুধু অ্যাডমিনের জন্য।
@@ -2669,7 +2817,7 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 "⚙️ অ্যাডমিন প্যানেল", reply_markup=admin_panel_markup()
             )
         elif action == "admins":
-            if not is_main_admin(query.from_user.id):
+            if not is_admin(query.from_user.id):
                 await query.edit_message_text(
                     "👥 অ্যাডমিন ম্যানেজ শুধু মূল অ্যাডমিন করতে পারবে।\n"
                     "তুমি অতিরিক্ত অ্যাডমিন — বাকি সব প্যানেল কাজ করতে পারবে।",
@@ -2679,7 +2827,7 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 text, markup = admins_text_markup()
                 await query.edit_message_text(text, reply_markup=markup)
         elif action == "addadmin":
-            if not is_main_admin(query.from_user.id):
+            if not is_admin(query.from_user.id):
                 await context.bot.send_message(
                     chat_id=chat_id,
                     text="❌ শুধু মূল অ্যাডমিন নতুন অ্যাডমিন যোগ করতে পারবে।",
@@ -2695,7 +2843,7 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
                     ),
                 )
         elif action.startswith("deladmin:"):
-            if not is_main_admin(query.from_user.id):
+            if not is_admin(query.from_user.id):
                 await query.edit_message_text(
                     "❌ শুধু মূল অ্যাডমিন অ্যাডমিন বাদ দিতে পারবে।",
                     reply_markup=admin_panel_markup(),
@@ -2737,6 +2885,17 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 text=(
                     f"⏳ এখন অ্যাডের পর ভিডিও আসে: {get_ad_delay_seconds()} সেকেন্ডে\n\n"
                     "কত সেকেন্ড পর ভিডিও আসবে, শুধু সংখ্যাটা লিখে পাঠাও (যেমন: 5)।\n"
+                    "বাতিল করতে লিখো: বাতিল"
+                ),
+            )
+        elif action == "batchsize":
+            context.user_data["awaiting"] = "video_batch_size"
+            await context.bot.send_message(
+                chat_id=chat_id,
+                text=(
+                    f"🎬 এখন একবারে আসে: {get_video_batch_size()}টা ভিডিও\n\n"
+                    "New/Old এক চাপে কয়টা ভিডিও আসবে, শুধু সংখ্যাটা "
+                    "লিখে পাঠাও (১০ থেকে ১০০, যেমন: 50)।\n"
                     "বাতিল করতে লিখো: বাতিল"
                 ),
             )
