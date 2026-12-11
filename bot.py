@@ -20,6 +20,10 @@ YouTube, TikTok, Facebook বা Instagram ভিডিওর লিংক প�
 সবকিছু বটের ভেতর থেকেই বদলানো যায় — ⚙️ অ্যাডমিন প্যানেল
 থেকে অ্যাড লিংক সেট/বদল, ভিডিওর নাম বদল, ডিলিট, ভিউ দেখা,
 ব্যাকআপ — কোড আবার আপলোড করতে হয় না।
+নতুন ভিডিও আপলোড হলেই সব ইউজারকে নোটিফিকেশন যায়
+(একসাথে অনেক দিলে ৬০ সেকেন্ড অপেক্ষা করে একটাই
+নোটিফিকেশন যায় — কয়টা নতুন ভিডিও, সেটা লিখে)।
+⚙️ অ্যাডমিন প্যানেল থেকে এই নোটিফিকেশন চালু/বন্ধ করা যায়।
 
 নিয়ম:
   * একবারে ১টা ভিডিও ডাউনলোড হয়।
@@ -181,6 +185,15 @@ VIDEO_AUTO_REMOVE_SECONDS = 300  # ৫ মিনিট
 # chat_id -> {"task": asyncio.Task, "token": str}
 _watch_sessions = {}
 _watch_start_lock = asyncio.Lock()
+
+# নতুন ভিডিও নোটিফিকেশন: অ্যাডমিন ভিডিও দিলে সব ইউজারকে
+# জানানো হয়। একসাথে অনেক ভিডিও ফরোয়ার্ড দিলে প্রতিটার জন্য
+# আলাদা নোটিফিকেশন যাবে না — শেষ ভিডিওর ৬০ সেকেন্ড পর
+# একটাই নোটিফিকেশন যাবে, কয়টা নতুন ভিডিও সেটা লিখে।
+NEW_VIDEO_NOTIFY_DELAY_SECONDS = 60
+_pending_new_video_titles = []  # নোটিফিকেশনের অপেক্ষায় থাকা নাম
+_new_video_notify_deadline = 0.0  # কখন পাঠাবে (loop time)
+_new_video_notify_task = None  # পেছনে চলা asyncio task
 
 # শাদিনের অ্যাড ডাইরেক্ট লিংক — deploy-এর পর যাতে অ্যাড
 # সাথে সাথে চলে, প্রথমবার চালু হলে একবারই তালিকায় যোগ হয়।
@@ -761,6 +774,106 @@ def set_setting(key, value):
         conn.commit()
     finally:
         conn.close()
+
+
+# ---------------- নতুন ভিডিও নোটিফিকেশন ----------------
+
+def new_video_notify_enabled():
+    """নতুন ভিডিওর নোটিফিকেশন চালু আছে কি না (ডিফল্ট: চালু)।"""
+    return get_setting("new_video_notify", "1") != "0"
+
+
+def set_new_video_notify(enabled):
+    set_setting("new_video_notify", "1" if enabled else "0")
+
+
+def bn_num(number):
+    """সংখ্যা বাংলায়: 5 -> ৫।"""
+    return str(number).translate(str.maketrans("0123456789", "০১২৩৪৫৬৭৮৯"))
+
+
+def new_video_notification_text(titles):
+    """সব ইউজারকে পাঠানোর নোটিফিকেশনের লেখা বানাও।
+
+    নাম থাকলে পরিষ্কার করে (লিংক/@মেনশন/সোর্সের ইনফো বাদ)
+    দেখানো হয়; "ভিডিও #নম্বর" ধরনের নাম দেখানো হয় না।
+    """
+    count = len(titles)
+    if count <= 1:
+        lines = ["🎬 নতুন ভিডিও আপলোড হয়েছে!"]
+    else:
+        lines = [f"🎬 {bn_num(count)}টা নতুন ভিডিও আপলোড হয়েছে!"]
+    clean = []
+    for title in titles:
+        name = caption_title(title)
+        if name and not name.startswith("ভিডিও #"):
+            clean.append(short_title(name, 80))
+    if clean:
+        lines.append("")
+        for name in clean[:5]:
+            lines.append(f"🎬 {name}")
+        if len(clean) > 5:
+            lines.append(f"আরো {bn_num(len(clean) - 5)}টা...")
+    lines.append("")
+    lines.append(
+        "বটে 🎬 ভিডিও দেখুন বাটনে চাপ দিয়ে ▶️ প্লে করুন "
+        "চাপলেই দেখতে পারবে।"
+    )
+    return "\n".join(lines)
+
+
+async def _new_video_notify_worker(bot):
+    """অপেক্ষা শেষ হলে একটাই নোটিফিকেশন সবাইকে পাঠাও।
+
+    নতুন ভিডিও এলে deadline পিছিয়ে যায়, তাই একসাথে অনেক
+    ভিডিও দিলেও একটাই নোটিফিকেশন যায়। পাঠানোর সময় নতুন
+    ভিডিও এলে সেটা পরের রাউন্ডে যাবে — পাঠানো আটকায় না,
+    অন্য কমান্ডও আটকায় না (background task)।
+    """
+    global _new_video_notify_task
+    try:
+        while _pending_new_video_titles:
+            wait = _new_video_notify_deadline - asyncio.get_running_loop().time()
+            if wait > 0:
+                await asyncio.sleep(wait)
+                continue
+            titles = list(_pending_new_video_titles)
+            _pending_new_video_titles.clear()
+            if not new_video_notify_enabled():
+                continue  # এর মধ্যে বন্ধ করে দিলে পাঠাবে না
+            text = new_video_notification_text(titles)
+            sent, failed = await do_broadcast(bot, text)
+            logger.info(
+                "New video notification: %s video(s), sent %s, failed %s",
+                len(titles), sent, failed,
+            )
+    except asyncio.CancelledError:
+        raise
+    except Exception as exc:
+        logger.warning("new video notification failed: %s", exc)
+    finally:
+        _new_video_notify_task = None
+
+
+def schedule_new_video_notification(bot, title):
+    """নতুন ভিডিওর নোটিফিকেশন সাজিয়ে রাখো (debounce)।
+
+    প্রতিটা নতুন ভিডিওতে ৬০ সেকেন্ডের অপেক্ষা আবার শুরু হয়,
+    তাই পরপর অনেক ভিডিও দিলে শেষটার ৬০ সেকেন্ড পর একটাই
+    নোটিফিকেশন যাবে। বন্ধ থাকলে কিছুই হবে না।
+    Returns True যদি সাজানো হয়।
+    """
+    global _new_video_notify_deadline, _new_video_notify_task
+    if not new_video_notify_enabled():
+        return False
+    _pending_new_video_titles.append(title or "")
+    loop = asyncio.get_running_loop()
+    _new_video_notify_deadline = loop.time() + NEW_VIDEO_NOTIFY_DELAY_SECONDS
+    if _new_video_notify_task is None or _new_video_notify_task.done():
+        _new_video_notify_task = loop.create_task(
+            _new_video_notify_worker(bot)
+        )
+    return True
 
 
 def add_ad_link(url):
@@ -1590,9 +1703,19 @@ async def handle_video_upload(update: Update, context: ContextTypes.DEFAULT_TYPE
             title = ""
         title = title[:200]
     video_id, title = add_video(file_id, title, file_unique_id)
+    # সত্যিকারের নতুন ভিডিও — সব ইউজারকে নোটিফিকেশন সাজাও।
+    # ডুপ্লিকেট হলে উপরে আগেই return হয়ে যায়, তাই এখানে
+    # শুধু নতুন ভিডিওই আসে। পরপর অনেক দিলে একটাই যাবে।
+    notify_scheduled = schedule_new_video_notification(context.bot, title)
+    notify_note = (
+        "\n🔔 ১ মিনিট পর সব ইউজারকে নতুন ভিডিওর নোটিফিকেশন যাবে"
+        " (একসাথে অনেক দিলে একটাই যাবে)।"
+        if notify_scheduled else ""
+    )
     if in_group:
         await message.reply_text(
             f"✅ ভিডিও অটো আপলোড হয়ে গেছে: #{video_id} — {title}"
+            + notify_note
         )
     elif forwarded:
         await message.reply_text(
@@ -1600,7 +1723,8 @@ async def handle_video_upload(update: Update, context: ContextTypes.DEFAULT_TYPE
             f"🔢 নম্বর: #{video_id}\n"
             f"🎬 নাম: {title}\n\n"
             "এখন সবাই \"🎬 ভিডিও দেখুন\" → ▶️ প্লে করুন চাপ দিয়ে এটা দেখতে পারবে।\n"
-            "নাম বদলাতে বা ডিলিট করতে ⚙️ অ্যাডমিন প্যানেল → 🎬 ভিডিও ম্যানেজ।",
+            "নাম বদলাতে বা ডিলিট করতে ⚙️ অ্যাডমিন প্যানেল → 🎬 ভিডিও ম্যানেজ।"
+            + notify_note,
             reply_markup=main_menu(user_id),
         )
     else:
@@ -1609,7 +1733,8 @@ async def handle_video_upload(update: Update, context: ContextTypes.DEFAULT_TYPE
             f"🔢 নম্বর: #{video_id}\n"
             f"🎬 নাম: {title}\n\n"
             "এখন সবাই \"🎬 ভিডিও দেখুন\" → ▶️ প্লে করুন চাপ দিয়ে এটা দেখতে পারবে।\n"
-            "নাম বদলাতে বা ডিলিট করতে ⚙️ অ্যাডমিন প্যানেল → 🎬 ভিডিও ম্যানেজ।",
+            "নাম বদলাতে বা ডিলিট করতে ⚙️ অ্যাডমিন প্যানেল → 🎬 ভিডিও ম্যানেজ।"
+            + notify_note,
             reply_markup=main_menu(user_id),
         )
 
@@ -1714,9 +1839,14 @@ def ad_links_text_markup():
 
 
 def admin_panel_markup():
+    notify_state = "চালু ✅" if new_video_notify_enabled() else "বন্ধ ❌"
     return InlineKeyboardMarkup(
         [
             [InlineKeyboardButton("🔗 অ্যাড লিংক ম্যানেজ", callback_data="admin:adlinks")],
+            [InlineKeyboardButton(
+                f"🔔 নতুন ভিডিও নোটিফিকেশন: {notify_state}",
+                callback_data="admin:notifytoggle",
+            )],
             [InlineKeyboardButton("🎬 ভিডিও ম্যানেজ", callback_data="admin:videos:0")],
             [InlineKeyboardButton("📊 Stats", callback_data="admin:stats")],
             [InlineKeyboardButton("👥 Users", callback_data="admin:users")],
@@ -1731,7 +1861,9 @@ async def show_admin_panel(send_func):
     await send_func(
         "⚙️ অ্যাডমিন প্যানেল\n\n"
         "🎬 ভিডিও দিতে বটে ভিডিও পাঠাও, ক্যাপশনে নাম লিখো।\n"
-        "সবকিছু এখান থেকেই বদলানো যাবে — কোড আবার আপলোড লাগবে না।",
+        "সবকিছু এখান থেকেই বদলানো যাবে — কোড আবার আপলোড লাগবে না।\n"
+        "🔔 নতুন ভিডিও দিলে সব ইউজারকে নোটিফিকেশন যায় — "
+        "নিচের বাটনে চাপ দিয়ে চালু/বন্ধ করা যাবে।",
         reply_markup=admin_panel_markup(),
     )
 
@@ -1751,6 +1883,10 @@ def admin_help_text():
         "📊 /stats — মোট ইউজার, ভিডিও, ভিউ, ডাউনলোড\n"
         "👥 /users — ইউজার তালিকা\n"
         "📣 /broadcast <লেখা> — সব ইউজারকে মেসেজ\n"
+        "🔔 নতুন ভিডিও আপলোড হলেই সব ইউজারকে অটোমেটিক "
+        "নোটিফিকেশন যায় (একসাথে অনেক দিলে ১ মিনিট পর একটাই, "
+        "কয়টা ভিডিও লিখে)। চালু/বন্ধ: ⚙️ অ্যাডমিন প্যানেল → "
+        "🔔 নতুন ভিডিও নোটিফিকেশন বাটন।\n"
         "💾 /backup — ভিডিও + অ্যাড লিংকের ব্যাকআপ ফাইল\n"
         "💾 /importvideos — ব্যাকআপ ফাইল থেকে ভিডিও ফিরিয়ে আনো\n"
         "💾 /exportusers — ইউজার লিস্ট ফাইল নাও\n"
@@ -1759,7 +1895,12 @@ def admin_help_text():
 
 
 async def do_broadcast(bot, text):
-    """সব ইউজারকে মেসেজ পাঠাও। Returns (sent, failed)।"""
+    """সব ইউজারকে মেসেজ পাঠাও। Returns (sent, failed)।
+
+    প্রতিটা পাঠানোর মাঝে ছোট্ট বিরতি থাকে (Telegram-এর সীমা
+    এড়াতে), আর এটা async বলে অন্য কমান্ড আটকায় না। ব্লক করা
+    ইউজার থাকলে সেটা failed হিসেবে গুনে এগিয়ে যায়।
+    """
     sent = 0
     failed = 0
     for user_id in get_all_user_ids():
@@ -1769,6 +1910,7 @@ async def do_broadcast(bot, text):
         except Exception as exc:
             failed += 1
             logger.warning("Broadcast to %s failed: %s", user_id, exc)
+        await asyncio.sleep(0.05)
     return sent, failed
 
 
@@ -2017,7 +2159,21 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if data.startswith("admin:"):
         action = data.split(":", 1)[1]
         await query.answer()
-        if action == "stats":
+        if action == "notifytoggle":
+            enabled = not new_video_notify_enabled()
+            set_new_video_notify(enabled)
+            state = "চালু ✅" if enabled else "বন্ধ ❌"
+            await query.edit_message_text(
+                "⚙️ অ্যাডমিন প্যানেল\n\n"
+                f"🔔 নতুন ভিডিও নোটিফিকেশন এখন: {state}\n"
+                + (
+                    "নতুন ভিডিও দিলে সব ইউজারকে নোটিফিকেশন যাবে।"
+                    if enabled
+                    else "নতুন ভিডিও দিলে আর নোটিফিকেশন যাবে না।"
+                ),
+                reply_markup=admin_panel_markup(),
+            )
+        elif action == "stats":
             await query.edit_message_text(stats_text())
         elif action.startswith("videos"):
             page = 0
