@@ -12,10 +12,12 @@ YouTube, TikTok, Facebook বা Instagram ভিডিওর লিংক প�
 আপলোড করা প্রথম ২০টা, আর "🕰️ Old Video" চাপলে তার
 আগের ২০টা; Old আবার চাপলে তারও আগের ২০টা — এভাবে
 ২০টা করে শেষ পর্যন্ত। প্রতিটা বাটন চাপলেই নতুন করে
-"▶️ প্লে করুন" বাটন আসে — ওটা চাপলেই সরাসরি ব্রাউজারে
-অ্যাড খোলে, আলাদা লিংকে চাপ দিতে হয় না (জোর করে ক্লিক
-করানো হয় না), আর চাপ দেওয়ার ৫ সেকেন্ড পর ওই ২০টা
-ভিডিও অ্যালবাম আকারে (১০টা করে) এসে পড়ে। ব্যাচের পর
+"▶️ প্লে করুন" বাটন আসে — ওটা WebApp বাটন, চাপলেই
+Telegram-এর "Open Link" বক্স/কাঁচা লিংক না দেখিয়ে সরাসরি
+অ্যাড খোলে (জোর করে ক্লিক করানো হয় না)। ভিডিও আসে
+অ্যাড খোলার পরেই — প্লে না চাপলে ভিডিও আসে না; অ্যাড
+খুললে তার ৫ সেকেন্ড পর ওই ২০টা ভিডিও অ্যালবাম আকারে
+(১০টা করে) এসে পড়ে, ব্যাক দিয়ে বটে এসে দেখা যায়। ব্যাচের পর
 New/Old বাটন দুটো আবার দেখা যায়, যাতে ব্যাক দিয়ে বটে
 এসে পরের ব্যাচ নেওয়া যায়; ৫ মিনিট পর ভিডিওর কপির
 সাথে বাটন দুটোও মুছে যায় আর হোম মেনু ফিরে আসে।
@@ -122,6 +124,7 @@ import json
 import logging
 import os
 import re
+import secrets
 import shutil
 import sqlite3
 import tempfile
@@ -148,6 +151,7 @@ from telegram import (
     KeyboardButton,
     ReplyKeyboardMarkup,
     Update,
+    WebAppInfo,
 )
 from telegram.ext import (
     ApplicationBuilder,
@@ -202,6 +206,18 @@ _watch_sessions = {}
 # chat_id -> New/Old বাটনের মেসেজের id (একটাই থাকবে, পুরনোটা মুছে যায়)
 _watch_buttons_messages = {}
 _watch_start_lock = asyncio.Lock()
+# ▶️ প্লে করুন এখন WebApp বাটন (২০২৬-১২-১২): সাধারণ URL
+# বাটনে চাপ দিলে Telegram "Open Link" বক্সে কাঁচা অ্যাড লিংক
+# দেখিয়ে দেয় — শাদিন সেটা চায় না। WebApp বাটনে সেই বক্স
+# আসে না, সরাসরি বটের নিজের Render সার্ভারের /play/<token>
+# পেজ খোলে, সেখান থেকে অ্যাডে redirect হয়। ওই পেজ খুললেই
+# (মানে প্লে চাপা হলেই) ভিডিও সেশন শুরু হয় — গেট দেখালেই
+# ভিডিও আসে না, অ্যাডে যাওয়ার পরেই আসে।
+PLAY_TOKEN_TTL_SECONDS = 600  # প্লে টোকেন ১০ মিনিট থাকে
+_play_tokens = {}  # token -> {chat_id, batch_index, ad_link, gate_message_id, expires, used}
+_play_tokens_lock = threading.Lock()
+_bot_loop = None  # Flask থ্রেড থেকে সেশন চালাতে বটের asyncio loop
+_bot_instance = None  # Flask থ্রেড থেকে সেশন চালাতে বট নিজে
 
 # নতুন ভিডিও নোটিফিকেশন: অ্যাডমিন ভিডিও দিলে সব ইউজারকে
 # জানানো হয়। একসাথে অনেক ভিডিও ফরোয়ার্ড দিলে প্রতিটার জন্য
@@ -1406,6 +1422,13 @@ def start_health_server():
     def health():
         return f"{BOT_NAME} is running", 200
 
+    @app.route("/play/<token>", methods=["GET"])
+    def play(token):
+        # ▶️ প্লে করুন (WebApp) চাপলে এই পেজ খোলে: প্রথমবার
+        # ভিডিও সেশন শুরু হয়, তারপর অ্যাডে redirect। ভুল/
+        # মেয়াদ-শেষ টোকেনে 404, কোনো সেশন শুরু হয় না।
+        return handle_play_token(token)
+
     thread = threading.Thread(
         target=lambda: app.run(host="0.0.0.0", port=port, use_reloader=False),
         daemon=True,
@@ -1921,7 +1944,11 @@ def _schedule_delayed_delete(bot, chat_id, message_ids, delete_at):
 
 
 async def _post_init(application):
-    """বট চালু হলেই অটো-ডিলিট sweeper শুরু করো।"""
+    """বট চালু হলেই অটো-ডিলিট sweeper শুরু করো, আর Flask
+    থ্রেডের /play পেজ থেকে সেশন চালাতে loop+বট ধরে রাখো।"""
+    global _bot_loop, _bot_instance
+    _bot_loop = asyncio.get_running_loop()
+    _bot_instance = application.bot
     application.bot_data["pending_delete_sweeper"] = asyncio.create_task(
         _pending_delete_sweeper(application.bot)
     )
@@ -2186,16 +2213,126 @@ async def _start_video_watch_session_locked(
     return task
 
 
+# ---- ▶️ প্লে করুন WebApp টোকেন (Open Link বক্স ছাড়া অ্যাড) ----
+
+def play_base_url():
+    """বটের নিজের সার্ভারের ঠিকানা — Render নিজে
+    RENDER_EXTERNAL_URL দিয়ে দেয়; না থাকলে জানা ঠিকানা।"""
+    base = (os.environ.get("RENDER_EXTERNAL_URL") or "").strip()
+    if not base:
+        base = "https://esay-earn-bot-1.onrender.com"
+    return base.rstrip("/")
+
+
+def _cleanup_play_tokens(now=None):
+    now = time.time() if now is None else now
+    with _play_tokens_lock:
+        expired = [
+            token for token, entry in _play_tokens.items()
+            if entry.get("expires", 0) <= now
+        ]
+        for token in expired:
+            _play_tokens.pop(token, None)
+
+
+def create_play_token(chat_id, batch_index, ad_link):
+    """একবারের প্লে টোকেন বানাও — গেট বাটনের WebApp URL-এ
+    থাকে। অ্যাড লিংকটা গেট বানানোর সময়েই ঘুরিয়ে বাছা হয়।"""
+    _cleanup_play_tokens()
+    token = secrets.token_urlsafe(24)
+    with _play_tokens_lock:
+        _play_tokens[token] = {
+            "chat_id": chat_id,
+            "batch_index": int(batch_index),
+            "ad_link": ad_link,
+            "gate_message_id": None,
+            "expires": time.time() + PLAY_TOKEN_TTL_SECONDS,
+            "used": False,
+        }
+    return token
+
+
+def set_play_token_gate(token, gate_message_id):
+    with _play_tokens_lock:
+        entry = _play_tokens.get(token)
+        if entry is not None:
+            entry["gate_message_id"] = gate_message_id
+
+
+def play_redirect_html(ad_link):
+    """অ্যাডে সাথে সাথে redirect করার ছোট্ট পেজ।"""
+    url = html.escape(ad_link or "", quote=True)
+    return (
+        "<!DOCTYPE html><html><head><meta charset=\"utf-8\">"
+        f"<meta http-equiv=\"refresh\" content=\"0;url={url}\">"
+        "<title>▶️</title></head><body>"
+        f"<script>window.location.replace({json.dumps(ad_link or '')});</script>"
+        "</body></html>"
+    )
+
+
+def handle_play_token(token):
+    """GET /play/<token>: প্রথমবার বৈধ হিটে ভিডিও সেশন শুরু
+    করে অ্যাডে redirect; আবার হিট/reload হলে নতুন সেশন
+    শুরু হয় না। ভুল/মেয়াদ-শেষ টোকেনে 404। Flask থ্রেড
+    থেকে চলে বলে সেশনটা বটের loop-এ পাঠানো হয়।"""
+    now = time.time()
+    with _play_tokens_lock:
+        entry = _play_tokens.get(token)
+        if entry is None or entry.get("expires", 0) <= now:
+            _play_tokens.pop(token, None)
+            return "Link expired", 404
+        first_hit = not entry.get("used")
+        if first_hit:
+            entry["used"] = True
+        snapshot = dict(entry)
+    if first_hit:
+        loop = _bot_loop
+        bot = _bot_instance
+        if loop is not None and bot is not None and loop.is_running():
+            try:
+                asyncio.run_coroutine_threadsafe(
+                    start_video_watch_session(
+                        bot,
+                        snapshot["chat_id"],
+                        snapshot.get("gate_message_id"),
+                        delay_seconds=get_ad_delay_seconds(),
+                        batch_index=snapshot["batch_index"],
+                    ),
+                    loop,
+                )
+                logger.info(
+                    "play token used chat=%s batch=%s",
+                    snapshot["chat_id"], snapshot["batch_index"],
+                )
+            except Exception as exc:
+                logger.warning("play session schedule failed: %s", exc)
+                with _play_tokens_lock:
+                    current = _play_tokens.get(token)
+                    if current is not None:
+                        current["used"] = False
+        else:
+            logger.warning("play token hit but bot loop not ready")
+            with _play_tokens_lock:
+                current = _play_tokens.get(token)
+                if current is not None:
+                    current["used"] = False
+    return play_redirect_html(snapshot["ad_link"]), 200
+
+
 async def show_video_ad_gate(bot, chat_id, prompt_message_id=None,
                              batch_index=0):
     """একটা "▶️ প্লে করুন" বাটন দেখাও — "অ্যাড দেখুন" বাটন নেই।
 
     New/Old যেটাই চাপা হোক, প্রতিবার নতুন মেসেজে অ্যাড গেট
-    আসে। প্লে করুন চাপলে অ্যাড খুলবে, ৫ সেকেন্ড পর ওই
-    ব্যাচের ভিডিও (ডিফল্ট ২০টা) এসে পড়বে — ব্যাক দিয়ে বটে
-    এলেই দেখা যাবে। অ্যাডে ক্লিক না করলেও ভিডিও আসবে, জোর
-    করে ক্লিক করানো হয় না। ব্যাচে ভিডিও না থাকলে অ্যাড না
-    দেখিয়ে শেষ হওয়ার কথা জানিয়ে বাটন দুটো আবার দেখানো হয়।
+    আসে। প্লে করুন WebApp বাটন — চাপলেই "Open Link" বক্স/
+    কাঁচা লিংক না দেখিয়ে সরাসরি অ্যাড খোলে। গেট দেখালেই
+    ভিডিও আসে না: অ্যাড খুললেই (/play/<token> পেজ হিট
+    হলেই) সেশন শুরু হয়, তার ৫ সেকেন্ড পর ওই ব্যাচের
+    ভিডিও (ডিফল্ট ২০টা) এসে পড়ে — ব্যাক দিয়ে বটে এলেই
+    দেখা যাবে। প্লে না চাপলে ভিডিও আসবে না। ব্যাচে ভিডিও
+    না থাকলে অ্যাড না দেখিয়ে শেষ হওয়ার কথা জানিয়ে বাটন
+    দুটো আবার দেখানো হয়।
     """
     total, _views = get_video_stats()
     if total == 0:
@@ -2250,18 +2387,33 @@ async def show_video_ad_gate(bot, chat_id, prompt_message_id=None,
         batch_label = f"🆕 New Video — সবচেয়ে নতুন {bn_num(len(batch_rows))}টা"
     else:
         batch_label = f"🕰️ Old Video — আগের {bn_num(len(batch_rows))}টা"
-    # গেটের লেখায় কখনো কাঁচা অ্যাড লিংক থাকবে না — বাটনটাই
-    # সরাসরি লিংক, চাপলেই ব্রাউজারে অ্যাড খোলে।
+    # গেটের লেখায় কখনো কাঁচা অ্যাড লিংক থাকবে না। বাটনটা
+    # WebApp — সাধারণ URL বাটনে Telegram "Open Link" বক্সে
+    # লিংক দেখিয়ে দেয়, WebApp বাটনে সেটা আসে না, সরাসরি
+    # অ্যাড খোলে। টোকেনে অ্যাড লিংকটা বাঁধা থাকে; /play
+    # পেজ খুললেই সেশন শুরু হয়ে অ্যাডে redirect হয়।
+    global _bot_loop, _bot_instance
+    try:
+        _bot_loop = asyncio.get_running_loop()
+        _bot_instance = bot
+    except RuntimeError:
+        pass
+    play_token = create_play_token(chat_id, batch_index, ad_link)
     text = (
         "▶️ প্লে করুন\n\n"
         f"{batch_label}\n"
-        "নিচের ▶️ প্লে করুন বাটনে চাপ দিলেই সরাসরি ব্রাউজারে "
-        "অ্যাড খুলবে — আলাদা লিংকে চাপ দিতে হবে না।\n"
-        f"{bn_num(get_ad_delay_seconds())} সেকেন্ড পর ভিডিওগুলো "
-        "এসে পড়বে, ব্যাক দিয়ে বটে এসে দেখবে।"
+        "নিচের ▶️ প্লে করুন বাটনে চাপ দিলেই সরাসরি অ্যাড "
+        "খুলবে — আলাদা লিংকে চাপ দিতে হবে না।\n"
+        f"অ্যাড খোলার {bn_num(get_ad_delay_seconds())} সেকেন্ড পর "
+        "ভিডিওগুলো এসে পড়বে, ব্যাক দিয়ে বটে এসে দেখবে।"
     )
     markup = InlineKeyboardMarkup(
-        [[InlineKeyboardButton("▶️ প্লে করুন", url=ad_link)]]
+        [[InlineKeyboardButton(
+            "▶️ প্লে করুন",
+            web_app=WebAppInfo(
+                url=f"{play_base_url()}/play/{play_token}"
+            ),
+        )]]
     )
     # গেটটা সবসময় নতুন মেসেজ হিসেবে পাঠাও — পুরনো প্রম্পট
     # edit করলে দ্বিতীয়বার অ্যাড বাটন চোখে পড়ে না / edit
@@ -2270,23 +2422,27 @@ async def show_video_ad_gate(bot, chat_id, prompt_message_id=None,
         chat_id=chat_id, text=text, reply_markup=markup
     )
     gate_message_id = message.message_id
+    set_play_token_gate(play_token, gate_message_id)
     logger.info(
         "ad gate shown chat=%s msg=%s batch=%s",
         chat_id, gate_message_id, batch_index,
+    )
+    # গেট মেসেজটা অটো-রিমুভ সময় পর মুছে যাবে — প্লে না
+    # চাপলেও আটকে থাকবে না। সেশন শুরু হলে একই id আবার
+    # লেখা হয় (upsert), হিসাব একটাই থাকে।
+    gate_delete_at = time.time() + get_auto_remove_seconds()
+    record_pending_deletes(chat_id, [gate_message_id], gate_delete_at)
+    _schedule_delayed_delete(
+        bot, chat_id, [gate_message_id], gate_delete_at
     )
     if prompt_message_id and prompt_message_id != gate_message_id:
         # New/Old বাটনের মেসেজটা মুছো না — ওটা থাকবে, ব্যাচের
         # পর নতুন বাটন মেসেজ এলে পুরনোটা তখন মুছে যাবে।
         # আগের কোনো অটো-ডিলিট হিসাব থাকলে শুধু সেটা বাদ দাও।
         forget_pending_deletes(chat_id, [prompt_message_id])
-    # ৫ সেকেন্ড পর এই ব্যাচের ভিডিও অটোমেটিক এসে পড়বে।
-    await start_video_watch_session(
-        bot,
-        chat_id,
-        gate_message_id,
-        delay_seconds=get_ad_delay_seconds(),
-        batch_index=batch_index,
-    )
+    # এখানে সেশন শুরু হয় না — ভিডিও আসবে অ্যাড খোলার
+    # পরেই। প্লে চাপলে /play/<token> পেজ হিট হবে, সেখান
+    # থেকে handle_play_token সেশন শুরু করবে।
 
 
 async def handle_video_upload(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -2723,7 +2879,8 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     ):
         # New = সবচেয়ে নতুন ব্যাচ (0), Old:<n> = তার আগের
         # ব্যাচগুলো একে একে। প্রতিবারই নতুন অ্যাড গেট আসবে,
-        # ৫ সেকেন্ড পর ওই ব্যাচের ভিডিও এসে পড়বে। পুরনো
+        # প্লে চেপে অ্যাড খুললেই ৫ সেকেন্ড পর ওই ব্যাচের
+        # ভিডিও এসে পড়বে। পুরনো
         # প্লে/লিস্ট বাটন New হিসেবে চলবে।
         batch_index = 0
         if data.startswith("videos:old:"):
