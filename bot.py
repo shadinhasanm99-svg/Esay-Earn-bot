@@ -1013,16 +1013,150 @@ def short_title(title, limit=60):
     return title
 
 
+# ---------------- একাধিক অ্যাডমিন (২০২৬-১২-১১) ----------------
+# সেফটির জন্য শাদিনের দ্বিতীয় আইডিও অ্যাডমিন থাকবে, যাতে একটা
+# আইডিতে সমস্যা হলেও আরেকটা দিয়ে বট চালানো যায়।
+# - Render env ADMIN_ID-তে কমা দিয়ে একাধিক ID দেওয়া যায়:
+#   যেমন "111111,222222" — পুরনো একটা ID-ও আগের মতো চলবে।
+#   এরাই "মূল অ্যাডমিন" — শুধু এরাই অ্যাডমিন যোগ/বাদ করতে পারবে,
+#   এদের প্যানেল থেকে বাদ দেওয়া যাবে না।
+# - অতিরিক্ত অ্যাডমিন অ্যাডমিন প্যানেলের "👥 অ্যাডমিন ম্যানেজ" থেকে
+#   numeric ID লিখে যোগ করা যায়; তালিকা ডেটাবেসের settings-এ
+#   থাকে, তাই আর ফাইল আপলোড লাগবে না। অতিরিক্ত অ্যাডমিন বাকি
+#   সব প্যানেল কাজ পারবে, শুধু অ্যাডমিন তালিকা বদলাতে পারবে না।
+# - DB পড়তে সমস্যা হলে env-এর মূল অ্যাডমিন সবসময় কাজ করবে।
+_extra_admins_cache = None
+_extra_admins_cache_at = 0.0
+
+
+def _parse_admin_ids(raw):
+    ids = []
+    for part in re.split(r"[,\s]+", str(raw or "")):
+        part = part.strip()
+        if not part:
+            continue
+        try:
+            value = int(part)
+        except ValueError:
+            continue
+        if value > 0 and value not in ids:
+            ids.append(value)
+    return ids
+
+
+def env_admin_ids():
+    """Render env ADMIN_ID-র মূল অ্যাডমিনদের তালিকা।"""
+    return _parse_admin_ids(ADMIN_ID)
+
+
 def admin_id_int():
+    ids = env_admin_ids()
+    return ids[0] if ids else None
+
+
+def is_main_admin(user_id):
     try:
-        return int(ADMIN_ID)
+        return int(user_id) in env_admin_ids()
     except (TypeError, ValueError):
-        return None
+        return False
+
+
+def extra_admin_ids(force=False):
+    """প্যানেল থেকে যোগ করা অতিরিক্ত অ্যাডমিন (DB settings-এ থাকে)।"""
+    global _extra_admins_cache, _extra_admins_cache_at
+    now = time.time()
+    if (
+        not force
+        and _extra_admins_cache is not None
+        and now - _extra_admins_cache_at < 30
+    ):
+        return list(_extra_admins_cache)
+    try:
+        ids = _parse_admin_ids(get_setting("extra_admin_ids", ""))
+    except Exception as exc:
+        logger.warning("extra_admin_ids porte parini: %s", exc)
+        return list(_extra_admins_cache or [])
+    _extra_admins_cache = ids
+    _extra_admins_cache_at = now
+    return list(ids)
+
+
+def all_admin_ids():
+    ids = env_admin_ids()
+    for value in extra_admin_ids():
+        if value not in ids:
+            ids.append(value)
+    return ids
 
 
 def is_admin(user_id):
-    admin = admin_id_int()
-    return admin is not None and user_id == admin
+    try:
+        uid = int(user_id)
+    except (TypeError, ValueError):
+        return False
+    if uid in env_admin_ids():
+        return True
+    return uid in extra_admin_ids()
+
+
+def add_extra_admin(new_id):
+    """অতিরিক্ত অ্যাডমিন যোগ করো। Returns (ok, message)।"""
+    global _extra_admins_cache, _extra_admins_cache_at
+    try:
+        uid = int(new_id)
+    except (TypeError, ValueError):
+        return False, "❌ এটা ঠিক numeric ID মনে হচ্ছে না। শুধু সংখ্যার ID লিখুন।"
+    if uid <= 0:
+        return False, "❌ এটা ঠিক numeric ID মনে হচ্ছে না। শুধু সংখ্যার ID লিখুন।"
+    if uid in env_admin_ids():
+        return False, "ℹ️ এই ID আগেই মূল অ্যাডমিন (Render env-এ আছে)।"
+    extras = extra_admin_ids(force=True)
+    if uid in extras:
+        return False, "ℹ️ এই ID আগেই অতিরিক্ত অ্যাডমিন তালিকায় আছে।"
+    extras.append(uid)
+    set_setting("extra_admin_ids", ",".join(str(x) for x in extras))
+    _extra_admins_cache = extras
+    _extra_admins_cache_at = time.time()
+    return True, f"✅ নতুন অ্যাডমিন যোগ হয়েছে: {uid}"
+
+
+def remove_extra_admin(remove_id):
+    """অতিরিক্ত অ্যাডমিন বাদ দাও। মূল অ্যাডমিন বাদ দেওয়া যায় না।"""
+    global _extra_admins_cache, _extra_admins_cache_at
+    try:
+        uid = int(remove_id)
+    except (TypeError, ValueError):
+        return False, "❌ এটা ঠিক numeric ID মনে হচ্ছে না।"
+    if uid in env_admin_ids():
+        return False, "❌ মূল অ্যাডমিনকে প্যানেল থেকে বাদ দেওয়া যাবে না।"
+    extras = extra_admin_ids(force=True)
+    if uid not in extras:
+        return False, "ℹ️ এই ID অতিরিক্ত অ্যাডমিন তালিকায় নেই।"
+    extras = [x for x in extras if x != uid]
+    set_setting("extra_admin_ids", ",".join(str(x) for x in extras))
+    _extra_admins_cache = extras
+    _extra_admins_cache_at = time.time()
+    return True, f"✅ অ্যাডমিন বাদ দেওয়া হয়েছে: {uid}"
+
+
+def admins_list_text():
+    lines = ["👥 অ্যাডমিন ম্যানেজ\n", "মূল অ্যাডমিন (Render env — বাদ দেওয়া যাবে না):"]
+    mains = env_admin_ids()
+    if mains:
+        lines += [f"• {x}" for x in mains]
+    else:
+        lines.append("• (env-এ ADMIN_ID বসানো নেই)")
+    lines.append("\nঅতিরিক্ত অ্যাডমিন (প্যানেল থেকে যোগ করা):")
+    extras = extra_admin_ids(force=True)
+    if extras:
+        lines += [f"• {x}" for x in extras]
+    else:
+        lines.append("• এখনো কেউ নেই")
+    lines.append(
+        "\nদ্বিতীয় আইডি যোগ করতে ওই আইডি থেকে @userinfobot-এ "
+        "/start দিয়ে numeric ID নিন, তারপর নিচের বাটনে চাপ দিয়ে ID লিখুন।"
+    )
+    return "\n".join(lines)
 
 
 def esc(value):
@@ -1357,6 +1491,26 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
                     f"✅ অ্যাডের পর ভিডিও এখন {value} সেকেন্ডে আসবে।",
                     reply_markup=main_menu(user_id),
                 )
+            return
+        if awaiting == "add_admin_id":
+            if not is_main_admin(user_id):
+                await update.message.reply_text(
+                    "❌ শুধু মূল অ্যাডমিন নতুন অ্যাডমিন যোগ করতে পারবে।",
+                    reply_markup=main_menu(user_id),
+                )
+                return
+            digits = text.strip().replace(" ", "")
+            ok, msg = add_extra_admin(digits)
+            if not ok and "numeric" in msg:
+                context.user_data["awaiting"] = "add_admin_id"
+                await update.message.reply_text(
+                    msg + "\nআবার ID লিখে পাঠাও, অথবা বাতিল লিখো।"
+                )
+                return
+            text2, markup = admins_text_markup()
+            await update.message.reply_text(
+                msg + "\n\n" + text2, reply_markup=markup
+            )
             return
         if awaiting == "broadcast":
             if not get_all_user_ids():
@@ -2167,6 +2321,19 @@ def ad_links_text_markup():
     return "\n".join(lines), InlineKeyboardMarkup(buttons)
 
 
+
+def admins_text_markup():
+    buttons = [
+        [InlineKeyboardButton("➕ নতুন অ্যাডমিন যোগ করুন", callback_data="admin:addadmin")],
+    ]
+    for uid in extra_admin_ids(force=True):
+        buttons.append([InlineKeyboardButton(
+            f"🗑 বাদ দিন: {uid}", callback_data=f"admin:deladmin:{uid}"
+        )])
+    buttons.append([InlineKeyboardButton("⬅️ অ্যাডমিন প্যানেল", callback_data="admin:panel")])
+    return admins_list_text(), InlineKeyboardMarkup(buttons)
+
+
 def admin_panel_markup():
     notify_state = "চালু ✅" if new_video_notify_enabled() else "বন্ধ ❌"
     return InlineKeyboardMarkup(
@@ -2189,6 +2356,7 @@ def admin_panel_markup():
             [InlineKeyboardButton("👥 Users", callback_data="admin:users")],
             [InlineKeyboardButton("📢 Broadcast", callback_data="admin:broadcast")],
             [InlineKeyboardButton("💾 Backup (ভিডিও + অ্যাড লিংক)", callback_data="admin:backup")],
+            [InlineKeyboardButton("👥 অ্যাডমিন ম্যানেজ", callback_data="admin:admins")],
             [InlineKeyboardButton("❓ কমান্ডের তালিকা", callback_data="admin:help")],
         ]
     )
@@ -2496,7 +2664,49 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if data.startswith("admin:"):
         action = data.split(":", 1)[1]
         await query.answer()
-        if action == "notifytoggle":
+        if action == "panel":
+            await query.edit_message_text(
+                "⚙️ অ্যাডমিন প্যানেল", reply_markup=admin_panel_markup()
+            )
+        elif action == "admins":
+            if not is_main_admin(query.from_user.id):
+                await query.edit_message_text(
+                    "👥 অ্যাডমিন ম্যানেজ শুধু মূল অ্যাডমিন করতে পারবে।\n"
+                    "তুমি অতিরিক্ত অ্যাডমিন — বাকি সব প্যানেল কাজ করতে পারবে।",
+                    reply_markup=admin_panel_markup(),
+                )
+            else:
+                text, markup = admins_text_markup()
+                await query.edit_message_text(text, reply_markup=markup)
+        elif action == "addadmin":
+            if not is_main_admin(query.from_user.id):
+                await context.bot.send_message(
+                    chat_id=chat_id,
+                    text="❌ শুধু মূল অ্যাডমিন নতুন অ্যাডমিন যোগ করতে পারবে।",
+                )
+            else:
+                context.user_data["awaiting"] = "add_admin_id"
+                await context.bot.send_message(
+                    chat_id=chat_id,
+                    text=(
+                        "➕ নতুন অ্যাডমিনের numeric Telegram ID লিখে পাঠাও।\n"
+                        "দ্বিতীয় আইডি থেকে @userinfobot-এ /start দিলেই ID পাবে।\n"
+                        "বাতিল করতে লিখো: বাতিল"
+                    ),
+                )
+        elif action.startswith("deladmin:"):
+            if not is_main_admin(query.from_user.id):
+                await query.edit_message_text(
+                    "❌ শুধু মূল অ্যাডমিন অ্যাডমিন বাদ দিতে পারবে।",
+                    reply_markup=admin_panel_markup(),
+                )
+            else:
+                _ok, msg = remove_extra_admin(action.split(":", 1)[1])
+                text, markup = admins_text_markup()
+                await query.edit_message_text(
+                    msg + "\n\n" + text, reply_markup=markup
+                )
+        elif action == "notifytoggle":
             enabled = not new_video_notify_enabled()
             set_new_video_notify(enabled)
             state = "চালু ✅" if enabled else "বন্ধ ❌"
