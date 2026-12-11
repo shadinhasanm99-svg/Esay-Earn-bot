@@ -180,6 +180,7 @@ VIDEO_AD_DELAY_SECONDS = 5  # প্লে করুন চাপার কত �
 VIDEO_AUTO_REMOVE_SECONDS = 300  # ৫ মিনিট
 # chat_id -> {"task": asyncio.Task, "token": str}
 _watch_sessions = {}
+_watch_start_lock = asyncio.Lock()
 
 # শাদিনের অ্যাড ডাইরেক্ট লিংক — deploy-এর পর যাতে অ্যাড
 # সাথে সাথে চলে, প্রথমবার চালু হলে একবারই তালিকায় যোগ হয়।
@@ -213,14 +214,48 @@ TURSO_AUTH_TOKEN = os.environ.get("TURSO_AUTH_TOKEN", "")
 # বাকি সময়টায় ফাইলে চলবে — বট বন্ধ হবে না।
 _turso_unreachable = False
 
+# ---- স্পিড (২০২৬-১২-১১): একটাই স্থায়ী কানেকশন + মেমরি ক্যাশ ----
+# আগে প্রতিটা ডেটাবেস কাজে নতুন করে Turso কানেকশন খুলে
+# "SELECT 1" দিয়ে যাচাই করা হতো — প্রতিবার নেটওয়ার্ক ঘুরে
+# আসতে সময় লাগত, আর সেটা বটের মূল থ্রেড আটকে রাখত বলে
+# মেনু/কমান্ডের জবাব ধীরে আসত। এখন কানেকশন একবার খুলে
+# সারাক্ষণ ধরে রাখা হয়, ভিডিও/অ্যাড লিংকের তালিকা মেমরিতে
+# ক্যাশ থাকে (বদল হলেই ক্যাশ মুছে যায়), আর একই ইউজারকে
+# বারবার ডেটাবেসে লেখা হয় না। ফিচার সব আগের মতোই।
+_db_lock = threading.RLock()
+_shared_conn = None
+_shared_is_turso = False
+_videos_cache = None      # get_all_videos()-এর সারি, None = ক্যাশ খালি
+_ad_links_cache = None    # get_ad_links()-এর সারি, None = ক্যাশ খালি
+_seen_users = {}          # user_id -> (username, first_name) লেখা হয়ে গেছে
+_ad_rotation_counter = None  # মেমরিতে ঘূর্ণন গণনা, প্রথমবার ডেটাবেস থেকে
 
-def db_connect():
-    """ইউজার তালিকার ডেটাবেসে কানেকশন দাও.
+# এই এররগুলো SQL-এর নিজের ভুল (যেমন কলাম আগেই আছে) —
+# কানেকশন ভাঙেনি, তাই আবার কানেক্ট/ফলব্যাক করা যাবে না।
+_SQL_ERROR_HINTS = (
+    "already exists", "duplicate column", "no such table",
+    "no such column", "constraint", "syntax error", "readonly",
+)
 
-    Turso সেট করা থাকলে (URL + token) অনলাইন ডেটাবেসে যায় —
-    Render restart হলেও ডেটা থাকে। না থাকলে আগের মতো
-    SQLite ফাইলে যায়। Turso-তে যাওয়া না গেলে বট বন্ধ না হয়ে
-    আপাতত ফাইলে চলে, আর /stats-এ সেটা দেখিয়ে দেয়।
+
+def _invalidate_videos_cache():
+    global _videos_cache
+    _videos_cache = None
+
+
+def _invalidate_ad_links_cache():
+    global _ad_links_cache
+    _ad_links_cache = None
+
+
+def _open_connection():
+    """নতুন আসল কানেকশন খোলো। Returns (conn, is_turso)।
+
+    Turso সেট করা থাকলে অনলাইন ডেটাবেসে যায় — Render restart
+    হলেও ডেটা থাকে। যাওয়া না গেলে বট বন্ধ না হয়ে আপাতত
+    SQLite ফাইলে চলে, আর /stats-এ সেটা দেখিয়ে দেয়।
+    "SELECT 1" যাচাইটা এখন শুধু কানেকশন খোলার সময় একবারই হয়,
+    প্রতিটা কাজে নয়।
     """
     global _turso_unreachable
     if TURSO_DATABASE_URL and libsql is not None and not _turso_unreachable:
@@ -229,11 +264,133 @@ def db_connect():
                 TURSO_DATABASE_URL, auth_token=TURSO_AUTH_TOKEN or ""
             )
             conn.execute("SELECT 1").fetchone()
-            return conn
+            return conn, True
         except Exception as exc:
             _turso_unreachable = True
             logger.warning("Turso-te jawa jayni (%s) — apatoto file-e cholche", exc)
-    return sqlite3.connect(DB_PATH)
+    return sqlite3.connect(DB_PATH, check_same_thread=False), False
+
+
+def _ensure_tables(conn):
+    """ফলব্যাক ফাইলে টেবিল না থাকলে বানিয়ে নাও (বট যাতে না ভাঙে)।"""
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS users ("
+        "user_id INTEGER PRIMARY KEY, "
+        "username TEXT, first_name TEXT, joined_at TEXT)"
+    )
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS videos ("
+        "id INTEGER PRIMARY KEY AUTOINCREMENT, "
+        "file_id TEXT NOT NULL, title TEXT, "
+        "views INTEGER NOT NULL DEFAULT 0, added_at TEXT, "
+        "file_unique_id TEXT)"
+    )
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS settings ("
+        "key TEXT PRIMARY KEY, value TEXT)"
+    )
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS ad_links ("
+        "id INTEGER PRIMARY KEY AUTOINCREMENT, "
+        "url TEXT NOT NULL, added_at TEXT)"
+    )
+    conn.commit()
+
+
+def _get_shared_conn():
+    global _shared_conn, _shared_is_turso
+    if _shared_conn is None:
+        _shared_conn, _shared_is_turso = _open_connection()
+    return _shared_conn
+
+
+def _drop_shared_conn():
+    global _shared_conn, _shared_is_turso
+    if _shared_conn is not None:
+        try:
+            _shared_conn.close()
+        except Exception:
+            pass
+    _shared_conn = None
+    _shared_is_turso = False
+
+
+def _is_sql_error(exc):
+    text = str(exc).lower()
+    return any(hint in text for hint in _SQL_ERROR_HINTS)
+
+
+def _run_db(method, sql, params):
+    """স্থায়ী কানেকশনে SQL চালাও; কানেকশন ভাঙলে একবার আবার
+    কানেক্ট করে চেষ্টা করো, তাও না হলে ফাইলে ফলব্যাক করো।"""
+    global _shared_conn, _shared_is_turso, _turso_unreachable
+    with _db_lock:
+        conn = _get_shared_conn()
+        try:
+            if params is None:
+                return getattr(conn, method)(sql)
+            return getattr(conn, method)(sql, params)
+        except Exception as exc:
+            if not _shared_is_turso or _is_sql_error(exc):
+                raise
+            logger.warning("Turso connection hariye geche (%s) — abar connect korchi", exc)
+            _drop_shared_conn()
+            # একবার নতুন Turso কানেকশনে আবার চেষ্টা।
+            try:
+                conn, is_turso = _open_connection()
+                _shared_conn, _shared_is_turso = conn, is_turso
+                if params is None:
+                    return getattr(conn, method)(sql)
+                return getattr(conn, method)(sql, params)
+            except Exception as exc2:
+                if _is_sql_error(exc2):
+                    raise
+                logger.warning("Turso-te abar jawa jayni (%s) — file-e cholche", exc2)
+                _turso_unreachable = True
+                _drop_shared_conn()
+                conn = sqlite3.connect(DB_PATH, check_same_thread=False)
+                _shared_conn, _shared_is_turso = conn, False
+                _ensure_tables(conn)
+                _invalidate_videos_cache()
+                _invalidate_ad_links_cache()
+                if params is None:
+                    return getattr(conn, method)(sql)
+                return getattr(conn, method)(sql, params)
+
+
+class _SharedConnection:
+    """db_connect()-এর ফেরত দেওয়া মোড়ক।
+
+    আসল কানেকশনটা সারাক্ষণ খোলা থাকে বলে close() কিছু করে না —
+    আগের কোডের প্রতিটা conn.close() এখন নিরাপদ no-op।
+    """
+
+    def execute(self, sql, params=None):
+        return _run_db("execute", sql, params)
+
+    def executemany(self, sql, params):
+        return _run_db("executemany", sql, params)
+
+    def commit(self):
+        with _db_lock:
+            conn = _get_shared_conn()
+            try:
+                conn.commit()
+            except Exception as exc:
+                if _shared_is_turso and not _is_sql_error(exc):
+                    # পরের কাজে নতুন কানেকশন খুলবে; বট ভাঙবে না।
+                    logger.warning("Turso commit failed (%s) — reconnect hobe", exc)
+                    _drop_shared_conn()
+                    return
+                raise
+
+    def close(self):
+        pass  # স্থায়ী কানেকশন বন্ধ করা হয় না — এটাই স্পিডের মূল কথা
+
+
+def db_connect():
+    """ডেটাবেসের স্থায়ী কানেকশনের মোড়ক দাও (প্রতিবার নতুন নয়)।"""
+    return _SharedConnection()
 
 
 def db_storage_label():
@@ -330,12 +487,19 @@ def init_db():
                 conn.commit()
         except Exception as exc:
             logger.warning("ad link seeding failed: %s", exc)
+        _invalidate_videos_cache()
+        _invalidate_ad_links_cache()
     finally:
         conn.close()
 
 
 def track_user(user):
     if user is None:
+        return
+    # একই ইউজারকে প্রতিটা মেসেজে আবার ডেটাবেসে লেখার দরকার
+    # নেই — এই রানে একবার লেখা হলেই যথেষ্ট (নাম বদলালে আবার লিখবে)।
+    seen_key = (user.username or "", user.first_name or "")
+    if _seen_users.get(user.id) == seen_key:
         return
     conn = db_connect()
     try:
@@ -352,6 +516,7 @@ def track_user(user):
             ),
         )
         conn.commit()
+        _seen_users[user.id] = seen_key
     except Exception as exc:
         logger.warning("track_user failed: %s", exc)
     finally:
@@ -421,6 +586,7 @@ def add_video(file_id, title, file_unique_id=""):
                 "UPDATE videos SET title = ? WHERE id = ?", (title, video_id)
             )
             conn.commit()
+        _invalidate_videos_cache()
         return video_id, title
     finally:
         conn.close()
@@ -430,14 +596,10 @@ def find_video_by_unique_id(file_unique_id):
     """একই ভিডিও আগেই জমা আছে কি না দেখো। থাকলে (id, title)।"""
     if not file_unique_id:
         return None
-    conn = db_connect()
-    try:
-        return conn.execute(
-            "SELECT id, title FROM videos WHERE file_unique_id = ?",
-            (file_unique_id,),
-        ).fetchone()
-    finally:
-        conn.close()
+    for row in get_all_videos():
+        if row[5] == file_unique_id:
+            return (row[0], row[2])
+    return None
 
 
 _CAPTION_JUNK_RE = re.compile(
@@ -477,41 +639,41 @@ def caption_title(caption):
 
 
 def get_video(video_id):
-    conn = db_connect()
-    try:
-        return conn.execute(
-            "SELECT id, file_id, title, views FROM videos WHERE id = ?",
-            (video_id,),
-        ).fetchone()
-    finally:
-        conn.close()
+    for row in get_all_videos():
+        if row[0] == video_id:
+            return (row[0], row[1], row[2], row[3])
+    return None
 
 
 def get_videos_page(page):
     """এক পেজের ভিডিও (নতুনগুলো আগে)। Returns (rows, total)।"""
-    conn = db_connect()
-    try:
-        total = conn.execute("SELECT COUNT(*) FROM videos").fetchone()[0]
-        rows = conn.execute(
-            "SELECT id, title, views FROM videos "
-            "ORDER BY id DESC LIMIT ? OFFSET ?",
-            (PAGE_SIZE, page * PAGE_SIZE),
-        ).fetchall()
-        return rows, total
-    finally:
-        conn.close()
+    all_rows = get_all_videos()
+    start = page * PAGE_SIZE
+    rows = [
+        (row[0], row[2], row[3])
+        for row in all_rows[start:start + PAGE_SIZE]
+    ]
+    return rows, len(all_rows)
 
 
 def get_all_videos():
-    conn = db_connect()
-    try:
-        return conn.execute(
-            "SELECT id, file_id, title, views, added_at, "
-            "COALESCE(file_unique_id, '') FROM videos "
-            "ORDER BY id DESC"
-        ).fetchall()
-    finally:
-        conn.close()
+    """সব ভিডিও (নতুনগুলো আগে) — মেমরি ক্যাশ থেকে, বদল হলে তবেই
+    আবার ডেটাবেস থেকে পড়ে। প্রতিটা প্লে/মেনু চাপে Turso ঘুরতে হয় না।"""
+    global _videos_cache
+    if _videos_cache is None:
+        conn = db_connect()
+        try:
+            _videos_cache = [
+                tuple(row)
+                for row in conn.execute(
+                    "SELECT id, file_id, title, views, added_at, "
+                    "COALESCE(file_unique_id, '') FROM videos "
+                    "ORDER BY id DESC"
+                ).fetchall()
+            ]
+        finally:
+            conn.close()
+    return list(_videos_cache)
 
 
 def update_video_title(video_id, title):
@@ -521,6 +683,7 @@ def update_video_title(video_id, title):
             "UPDATE videos SET title = ? WHERE id = ?", (title, video_id)
         )
         conn.commit()
+        _invalidate_videos_cache()
     finally:
         conn.close()
 
@@ -530,17 +693,41 @@ def delete_video(video_id):
     try:
         conn.execute("DELETE FROM videos WHERE id = ?", (video_id,))
         conn.commit()
+        _invalidate_videos_cache()
     finally:
         conn.close()
 
 
+def _bump_cached_views(video_ids):
+    if _videos_cache is None:
+        return
+    wanted = set(video_ids)
+    for index, row in enumerate(_videos_cache):
+        if row[0] in wanted:
+            _videos_cache[index] = (
+                row[0], row[1], row[2], (row[3] or 0) + 1, row[4], row[5]
+            )
+
+
 def increment_views(video_id):
+    increment_views_many([video_id])
+
+
+def increment_views_many(video_ids):
+    """অনেকগুলো ভিডিওর ভিউ একবারে বাড়াও — আগে প্রতিটার জন্য
+    আলাদা করে ডেটাবেসে লিখতে হতো, অ্যালবাম পাঠানো ধীর হতো।"""
+    ids = [int(v) for v in video_ids]
+    if not ids:
+        return
     conn = db_connect()
     try:
+        placeholders = ",".join("?" for _ in ids)
         conn.execute(
-            "UPDATE videos SET views = views + 1 WHERE id = ?", (video_id,)
+            f"UPDATE videos SET views = views + 1 WHERE id IN ({placeholders})",
+            tuple(ids),
         )
         conn.commit()
+        _bump_cached_views(ids)
     except Exception as exc:
         logger.warning("increment_views failed: %s", exc)
     finally:
@@ -548,14 +735,8 @@ def increment_views(video_id):
 
 
 def get_video_stats():
-    conn = db_connect()
-    try:
-        row = conn.execute(
-            "SELECT COUNT(*), COALESCE(SUM(views), 0) FROM videos"
-        ).fetchone()
-        return (row[0], row[1]) if row else (0, 0)
-    finally:
-        conn.close()
+    rows = get_all_videos()
+    return len(rows), sum((row[3] or 0) for row in rows)
 
 
 def get_setting(key, default=""):
@@ -598,19 +779,27 @@ def add_ad_link(url):
             ).fetchone()
             link_id = row[0] if row else 0
         total = conn.execute("SELECT COUNT(*) FROM ad_links").fetchone()[0]
+        _invalidate_ad_links_cache()
         return link_id, total
     finally:
         conn.close()
 
 
 def get_ad_links():
-    conn = db_connect()
-    try:
-        return conn.execute(
-            "SELECT id, url FROM ad_links ORDER BY id"
-        ).fetchall()
-    finally:
-        conn.close()
+    """সব অ্যাড লিংক — মেমরি ক্যাশ থেকে, বদল হলে তবেই আবার পড়ে।"""
+    global _ad_links_cache
+    if _ad_links_cache is None:
+        conn = db_connect()
+        try:
+            _ad_links_cache = [
+                tuple(row)
+                for row in conn.execute(
+                    "SELECT id, url FROM ad_links ORDER BY id"
+                ).fetchall()
+            ]
+        finally:
+            conn.close()
+    return list(_ad_links_cache)
 
 
 def delete_ad_link(link_id):
@@ -618,6 +807,7 @@ def delete_ad_link(link_id):
     try:
         conn.execute("DELETE FROM ad_links WHERE id = ?", (link_id,))
         conn.commit()
+        _invalidate_ad_links_cache()
     finally:
         conn.close()
 
@@ -627,6 +817,7 @@ def clear_ad_links():
     try:
         conn.execute("DELETE FROM ad_links")
         conn.commit()
+        _invalidate_ad_links_cache()
     finally:
         conn.close()
 
@@ -637,15 +828,26 @@ def next_ad_link():
     প্রতিবার অ্যাড গেট দেখানোর সময় তালিকার পরের লিংকটা আসে,
     যাতে সব লিংক সমানভাবে দেখানো হয়। তালিকা খালি থাকলে ""।
     """
+    global _ad_rotation_counter
     links = get_ad_links()
     if not links:
         return ""
-    try:
-        counter = int(get_setting("ad_rotation", "0") or 0)
-    except ValueError:
-        counter = 0
+    # গণনাটা মেমরিতে থাকে — আগে প্রতিবার প্লে চাপলে ডেটাবেসে
+    # পড়া+লেখা দুটোই করতে হতো। সংরক্ষণটা পেছনে থ্রেডে হয়,
+    # জবাব আটকায় না।
+    if _ad_rotation_counter is None:
+        try:
+            _ad_rotation_counter = int(get_setting("ad_rotation", "0") or 0)
+        except ValueError:
+            _ad_rotation_counter = 0
+    counter = _ad_rotation_counter
+    _ad_rotation_counter = counter + 1
     url = links[counter % len(links)][1]
-    set_setting("ad_rotation", str(counter + 1))
+    threading.Thread(
+        target=set_setting,
+        args=("ad_rotation", str(counter + 1)),
+        daemon=True,
+    ).start()
     return url
 
 
@@ -1138,8 +1340,7 @@ async def _send_all_watch_videos(bot, chat_id):
                     chat_id=chat_id, media=media
                 )
                 message_ids.extend(m.message_id for m in messages)
-                for video_id, *_rest in chunk:
-                    increment_views(video_id)
+                increment_views_many([row[0] for row in chunk])
                 sent += len(chunk)
                 continue
             except Exception as exc:
@@ -1229,6 +1430,15 @@ async def start_video_watch_session(
     bot, chat_id, prompt_message_id=None, delay_seconds=0
 ):
     """সব ভিডিও পাঠানোর সেশন শুরু করো; আগেরটা থাকলে বন্ধ করে দাও।"""
+    async with _watch_start_lock:
+        return await _start_video_watch_session_locked(
+            bot, chat_id, prompt_message_id, delay_seconds
+        )
+
+
+async def _start_video_watch_session_locked(
+    bot, chat_id, prompt_message_id=None, delay_seconds=0
+):
     old = _watch_sessions.pop(chat_id, None)
     if old:
         old_task = old.get("task")
@@ -1649,6 +1859,7 @@ def import_backup_data(data):
                 existing_unique.add(unique_id)
             added += 1
         conn.commit()
+        _invalidate_videos_cache()
     finally:
         conn.close()
     # অ্যাড লিংক ফিরিয়ে আনো (আগের ব্যাকআপের একটা লিংকও চলবে)।
@@ -2113,7 +2324,13 @@ def main():
         raise SystemExit(1)
     start_health_server()
     init_db()
-    application = ApplicationBuilder().token(BOT_TOKEN).build()
+    # concurrent_updates: একটা ডাউনলোড/ব্রডকাস্ট চলার সময় অন্য
+    # কমান্ড (যেমন /exportusers) লাইনে আটকে থাকবে না। ডাউনলোড
+    # আগের মতোই একবারে একটা হয় (_download_lock), ডেটাবেসের
+    # কাজ লক দিয়ে সুরক্ষিত।
+    application = (
+        ApplicationBuilder().token(BOT_TOKEN).concurrent_updates(True).build()
+    )
     application.add_handler(CommandHandler("start", start))
     application.add_handler(CommandHandler("stats", cmd_stats))
     application.add_handler(CommandHandler("broadcast", cmd_broadcast))
