@@ -4,13 +4,17 @@
 YouTube, TikTok, Facebook বা Instagram ভিডিওর লিংক পাঠালে
 বট ভিডিওটা ডাউনলোড করে তোমাকে পাঠিয়ে দেবে।
 
-এর সাথে "🎬 ভিডিও দেখুন" অপশনও আছে (২০২৬-১২-১১ যোগ করা):
-অ্যাডমিন বটে ভিডিও আপলোড দিলে সবাই লিস্ট থেকে দেখতে পারে।
-ভিডিও চালু করার আগে অ্যাডের মেসেজ দেখায় — "🔗 অ্যাড দেখুন"
-বাটনে অ্যাডমিনের ডাইরেক্ট লিংক, আর "▶️ ভিডিও চালু করুন"
-বাটনে চাপ দিলেই ভিডিও খুলে যায় (অ্যাডে ক্লিক করা হোক বা
-না হোক — জোর করে ক্লিক করানো হয় না)। অ্যাড লিংক সেট করা
-না থাকলে ভিডিও সরাসরি খুলে যায়।
+এর সাথে "🎬 ভিডিও" অপশনও আছে (২০২৬-১২-১১ যোগ করা):
+অ্যাডমিন বটে ভিডিও আপলোড দিলে সবাই একটা "▶️ Play" বাটনে
+চাপ দিয়ে সব ভিডিও একসাথে দেখতে পারে। Play চাপলে আগে
+অ্যাডের মেসেজ আসে — "🔗 অ্যাড দেখুন" বাটনে অ্যাডমিনের
+ডাইরেক্ট লিংক থাকে (জোর করে ক্লিক করানো হয় না) — তারপর
+সব ভিডিও একসাথে অ্যালবাম আকারে আসে। ৩০ সেকেন্ড পর
+চ্যাটে পাঠানো কপিগুলো অটোমেটিক মুছে যায়, আবার দেখতে
+Play চাপ দিয়ে অ্যাড দেখতে হয়। গুরুত্বপূর্ণ: অটো-রিমুভ
+শুধু চ্যাটের কপি মোছে — অ্যাডমিনের আপলোড করা আসল
+ভিডিওগুলো ডেটাবেস/লিস্ট থেকে কখনো মোছে না। অ্যাড লিংক
+সেট করা না থাকলে ভিডিও সরাসরি আসে।
 সবকিছু বটের ভেতর থেকেই বদলানো যায় — ⚙️ অ্যাডমিন প্যানেল
 থেকে অ্যাড লিংক সেট/বদল, ভিডিওর নাম বদল, ডিলিট, ভিউ দেখা,
 ব্যাকআপ — কোড আবার আপলোড করতে হয় না।
@@ -122,6 +126,7 @@ from flask import Flask
 from telegram import (
     InlineKeyboardButton,
     InlineKeyboardMarkup,
+    InputMediaVideo,
     KeyboardButton,
     ReplyKeyboardMarkup,
     Update,
@@ -161,7 +166,17 @@ VIDEO_URL_RE = re.compile(
 _download_lock = asyncio.Lock()
 _total_downloads = 0
 
-PAGE_SIZE = 10  # ভিডিও লিস্টের এক পেজে কয়টা ভিডিও দেখাবে
+PAGE_SIZE = 10  # অ্যাডমিনের ভিডিও ম্যানেজ লিস্টে এক পেজে কয়টা দেখাবে
+
+# ভিডিও দেখার নতুন নিয়ম (শাদিনের কথা অনুযায়ী, ২০২৬-১২-১১):
+# ▶️ Play চাপলে আগে অ্যাডের মেসেজ আসবে, কয়েক সেকেন্ড পর
+# সব ভিডিও একসাথে আসবে, আর ৩০ সেকেন্ড পর চ্যাটে পাঠানো
+# কপিগুলো অটোমেটিক মুছে যাবে। আপলোড করা আসল ভিডিও
+# ডেটাবেস থেকে মোছা হয় না — শুধু চ্যাটের কপি মোছে।
+VIDEO_AD_DELAY_SECONDS = 5
+VIDEO_AUTO_REMOVE_SECONDS = 30
+# chat_id -> {"task": asyncio.Task, "token": str}
+_watch_sessions = {}
 
 # শাদিনের অ্যাড ডাইরেক্ট লিংক — deploy-এর পর যাতে অ্যাড
 # সাথে সাথে চলে, প্রথমবার চালু হলে একবারই তালিকায় যোগ হয়।
@@ -175,7 +190,7 @@ SEED_AD_LINKS = [
 def main_menu(user_id):
     rows = [
         [KeyboardButton("📥 ভিডিও ডাউনলোড")],
-        [KeyboardButton("🎬 ভিডিও দেখুন")],
+        [KeyboardButton("🎬 ভিডিও")],
     ]
     if is_admin(user_id):
         rows.append([KeyboardButton("⚙️ অ্যাডমিন প্যানেল")])
@@ -668,9 +683,10 @@ def welcome_text():
         "৫০ MB পর্যন্ত ভিডিও সরাসরি পাঠিয়ে দেব।\n"
         "৫০–১০০ MB হলে ডাউনলোড লিংক দেব (লিংকটা ১ ঘণ্টা থাকে)।\n"
         "একবারে ১টা ভিডিও ডাউনলোড হয়।\n\n"
-        "🎬 ভিডিও দেখুন\n\n"
-        "নিচের \"🎬 ভিডিও দেখুন\" বাটনে চাপ দিলে বটে থাকা সব\n"
-        "ভিডিওর লিস্ট আসবে — পছন্দেরটা চাপ দিলেই দেখতে পারবে।"
+        "🎬 ভিডিও\n\n"
+        "নিচের \"🎬 ভিডিও\" বাটনে চাপ দিয়ে ▶️ Play চাপলেই আগে\n"
+        "একটা অ্যাড আসবে, তারপর বটে থাকা সব ভিডিও একসাথে\n"
+        "দেখতে পারবে।"
     )
 
 
@@ -910,7 +926,12 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
     # ভিডিওর নতুন নাম / broadcast লেখা) সেটা আগে নাও। মেনু বাটন
     # চাপলে বা "বাতিল" লিখলে অপেক্ষা বাতিল হয়ে যায়।
     awaiting = context.user_data.get("awaiting")
-    menu_buttons = ("📥 ভিডিও ডাউনলোড", "🎬 ভিডিও দেখুন", "⚙️ অ্যাডমিন প্যানেল")
+    menu_buttons = (
+        "📥 ভিডিও ডাউনলোড",
+        "🎬 ভিডিও",
+        "🎬 ভিডিও দেখুন",  # পুরনো কিবোর্ডের জন্য
+        "⚙️ অ্যাডমিন প্যানেল",
+    )
     if awaiting and is_admin(user_id) and text not in menu_buttons:
         context.user_data.pop("awaiting", None)
         if text == "বাতিল":
@@ -974,8 +995,8 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if text == "📥 ভিডিও ডাউনলোড":
         await menu_video(update, context)
         return
-    if text == "🎬 ভিডিও দেখুন":
-        await show_video_list(update.message.reply_text, page=0)
+    if text in ("🎬 ভিডিও", "🎬 ভিডিও দেখুন"):
+        await show_video_play_prompt(update.message.reply_text)
         return
     if text == "⚙️ অ্যাডমিন প্যানেল":
         if is_admin(user_id):
@@ -993,7 +1014,7 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(
         "📥 ভিডিও ডাউনলোড করতে লিংক পাঠাও — YouTube, TikTok, Facebook "
         "বা Instagram।\n"
-        "🎬 আর বটের ভিডিও দেখতে নিচের \"ভিডিও দেখুন\" বাটনে চাপ দাও।\n\n"
+        "🎬 আর বটের ভিডিও দেখতে নিচের \"🎬 ভিডিও\" বাটনে চাপ দাও।\n\n"
         "যেমন: https://www.youtube.com/watch?v=...",
         reply_markup=main_menu(user_id),
     )
@@ -1007,45 +1028,16 @@ async def handle_photo(update: Update, context: ContextTypes.DEFAULT_TYPE):
     track_user(update.effective_user)
     await update.message.reply_text(
         "📥 ভিডিও ডাউনলোড করতে লিংক পাঠাও, আর 🎬 ভিডিও দেখতে "
-        "\"ভিডিও দেখুন\" বাটনে চাপ দাও।",
+        "\"🎬 ভিডিও\" বাটনে চাপ দাও।",
         reply_markup=main_menu(update.effective_user.id),
     )
 
 
-# ---------------- ভিডিও দেখুন: লিস্ট, অ্যাড গেট, আপলোড ----------------
-
-def video_list_markup(page):
-    """ভিডিও লিস্টের বাটন বানাও। Returns (markup, total) বা (None, 0)।"""
-    rows, total = get_videos_page(page)
-    if total == 0:
-        return None, 0
-    buttons = [
-        [
-            InlineKeyboardButton(
-                f"🎬 {short_title(title)}",
-                callback_data=f"watch:{video_id}",
-            )
-        ]
-        for video_id, title, _views in rows
-    ]
-    total_pages = (total + PAGE_SIZE - 1) // PAGE_SIZE
-    nav = []
-    if page > 0:
-        nav.append(InlineKeyboardButton("⬅️ আগের", callback_data=f"list:{page - 1}"))
-    if page < total_pages - 1:
-        nav.append(InlineKeyboardButton("পরের ➡️", callback_data=f"list:{page + 1}"))
-    if nav:
-        buttons.append(nav)
-    return InlineKeyboardMarkup(buttons), total
-
-
-def video_list_text(page, total):
-    total_pages = (total + PAGE_SIZE - 1) // PAGE_SIZE
-    return (
-        f"🎬 ভিডিওর লিস্ট (মোট {total}টা)\n"
-        f"পেজ {page + 1}/{total_pages} — পছন্দের ভিডিওতে চাপ দাও:"
-    )
-
+# ---------------- ভিডিও: Play, অ্যাড, সব ভিডিও, অটো-রিমুভ ----------------
+# নিয়ম: 🎬 ভিডিও → একটাই ▶️ Play বাটন → আগে অ্যাডের মেসেজ →
+# সব ভিডিও একসাথে অ্যালবাম আকারে → ৩০ সেকেন্ড পর চ্যাটের
+# কপিগুলো অটোমেটিক মুছে যায়। আপলোড করা আসল ভিডিওগুলো
+# ডেটাবেস/লিস্টে থেকেই যায়, কখনো মোছা হয় না।
 
 EMPTY_VIDEOS_TEXT = (
     "😔 এখনো কোনো ভিডিও দেওয়া হয়নি।\n"
@@ -1053,28 +1045,228 @@ EMPTY_VIDEOS_TEXT = (
 )
 
 
-async def show_video_list(send_func, page=0):
-    markup, total = video_list_markup(page)
-    if markup is None:
+def video_play_prompt_text(total):
+    return (
+        f"🎬 মোট {total}টা ভিডিও আছে।\n\n"
+        "▶️ Play বাটনে চাপ দিলে আগে একটা অ্যাড আসবে, তারপর "
+        "সব ভিডিও একসাথে দেখাবে।\n"
+        f"⏳ ভিডিওগুলো {int(VIDEO_AUTO_REMOVE_SECONDS)} সেকেন্ড পর "
+        "চ্যাট থেকে অটোমেটিক মুছে যাবে। আবার দেখতে হলে আবার "
+        "▶️ Play চাপ দিয়ে অ্যাড দেখতে হবে।"
+    )
+
+
+def video_play_prompt_markup():
+    return InlineKeyboardMarkup(
+        [[InlineKeyboardButton("▶️ Play", callback_data="videos:play")]]
+    )
+
+
+async def show_video_play_prompt(send_func):
+    total, _views = get_video_stats()
+    if total == 0:
         await send_func(EMPTY_VIDEOS_TEXT)
         return
-    await send_func(video_list_text(page, total), reply_markup=markup)
-
-
-async def send_watch_video(bot, chat_id, video_id):
-    """জমা থাকা ভিডিওটা পাঠাও আর ভিউ বাড়াও। সফল হলে True।"""
-    row = get_video(video_id)
-    if row is None:
-        return False
-    _id, file_id, title, _views = row
-    await bot.send_video(
-        chat_id=chat_id,
-        video=file_id,
-        caption=f"🎬 {title}",
-        supports_streaming=True,
+    await send_func(
+        video_play_prompt_text(total),
+        reply_markup=video_play_prompt_markup(),
     )
-    increment_views(video_id)
-    return True
+
+
+async def _delete_chat_messages(bot, chat_id, message_ids):
+    """চ্যাটে পাঠানো কপিগুলো মোছো। ডেটাবেসের ভিডিও মোছা হয় না।"""
+    for message_id in dict.fromkeys(message_ids):
+        if not message_id:
+            continue
+        try:
+            await bot.delete_message(chat_id=chat_id, message_id=message_id)
+        except Exception as exc:
+            logger.debug("Watch message delete failed: %s", exc)
+
+
+async def _send_all_watch_videos(bot, chat_id):
+    """সব আপলোড করা ভিডিও একসাথে পাঠাও।
+
+    Telegram অ্যালবামে একবারে সর্বোচ্চ ১০টা ভিডিও যায়, তাই
+    বেশি থাকলে পরপর কয়েকটা অ্যালবামে সবগুলোই পাঠানো হয় —
+    একটা একটা করে বাছতে হয় না, সব একসাথেই দেখা যায়।
+    Returns (message_ids, sent_count, failed_count)।
+    """
+    rows = get_all_videos()
+    if not rows:
+        return [], 0, 0
+
+    message_ids = []
+    sent = 0
+    failed = 0
+    header = await bot.send_message(
+        chat_id=chat_id,
+        text=(
+            f"🎬 সব ভিডিও একসাথে (মোট {len(rows)}টা)\n"
+            f"⏳ {int(VIDEO_AUTO_REMOVE_SECONDS)} সেকেন্ড পর এগুলো "
+            "চ্যাট থেকে অটোমেটিক মুছে যাবে। আবার দেখতে 🎬 ভিডিও → "
+            "▶️ Play চাপ দাও।"
+        ),
+    )
+    message_ids.append(header.message_id)
+
+    for start in range(0, len(rows), 10):
+        chunk = rows[start:start + 10]
+        if len(chunk) > 1:
+            try:
+                media = [
+                    InputMediaVideo(
+                        media=file_id,
+                        caption=f"🎬 {str(title)[:900]}",
+                        supports_streaming=True,
+                    )
+                    for _id, file_id, title, *_rest in chunk
+                ]
+                messages = await bot.send_media_group(
+                    chat_id=chat_id, media=media
+                )
+                message_ids.extend(m.message_id for m in messages)
+                for video_id, *_rest in chunk:
+                    increment_views(video_id)
+                sent += len(chunk)
+                continue
+            except Exception as exc:
+                logger.warning(
+                    "Watch album send failed, sending one by one: %s", exc
+                )
+        # একটা মাত্র ভিডিও থাকলে, অথবা অ্যালবাম না গেলে,
+        # আলাদা করে পাঠাও যাতে বাকিগুলো অন্তত যায়।
+        for video_id, file_id, title, *_rest in chunk:
+            try:
+                message = await bot.send_video(
+                    chat_id=chat_id,
+                    video=file_id,
+                    caption=f"🎬 {str(title)[:900]}",
+                    supports_streaming=True,
+                )
+                message_ids.append(message.message_id)
+                increment_views(video_id)
+                sent += 1
+            except Exception as exc:
+                logger.warning("Watch video send failed: %s", exc)
+                failed += 1
+    return message_ids, sent, failed
+
+
+async def _run_video_watch_session(bot, chat_id, prompt_message_id, token):
+    message_ids = []
+    if prompt_message_id:
+        message_ids.append(prompt_message_id)
+    try:
+        total, _views = get_video_stats()
+        if total == 0:
+            message = await bot.send_message(
+                chat_id=chat_id, text=EMPTY_VIDEOS_TEXT
+            )
+            message_ids.append(message.message_id)
+            await asyncio.sleep(VIDEO_AUTO_REMOVE_SECONDS)
+            return
+
+        ad_link = next_ad_link()
+        if ad_link:
+            ad_text = (
+                "📢 অ্যাড\n\n"
+                "নিচের বাটনে চাপ দিয়ে অ্যাডটা দেখো। "
+                f"{int(VIDEO_AD_DELAY_SECONDS)} সেকেন্ড পর সব ভিডিও "
+                "একসাথে আসবে।"
+            )
+            ad_markup = InlineKeyboardMarkup(
+                [[InlineKeyboardButton("🔗 অ্যাড দেখুন", url=ad_link)]]
+            )
+        else:
+            ad_text = "▶️ সব ভিডিও একসাথে আসছে..."
+            ad_markup = None
+
+        # Play বাটনের মেসেজটাই অ্যাডের মেসেজ হয়ে যাবে, যাতে
+        # চ্যাটে বাড়তি মেসেজ না জমে। পুরনো মেসেজ edit না হলে
+        # নতুন মেসেজ পাঠানো হয়।
+        edited = False
+        if prompt_message_id:
+            try:
+                await bot.edit_message_text(
+                    chat_id=chat_id,
+                    message_id=prompt_message_id,
+                    text=ad_text,
+                    reply_markup=ad_markup,
+                )
+                edited = True
+            except Exception as exc:
+                logger.debug("Watch prompt edit failed: %s", exc)
+        if not edited:
+            message = await bot.send_message(
+                chat_id=chat_id, text=ad_text, reply_markup=ad_markup
+            )
+            message_ids.append(message.message_id)
+
+        if ad_link and VIDEO_AD_DELAY_SECONDS > 0:
+            await asyncio.sleep(VIDEO_AD_DELAY_SECONDS)
+
+        video_message_ids, sent, failed = await _send_all_watch_videos(
+            bot, chat_id
+        )
+        message_ids.extend(video_message_ids)
+        if sent == 0:
+            message = await bot.send_message(
+                chat_id=chat_id,
+                text="❌ ভিডিওগুলো পাঠানো যায়নি — একটু পরে আবার চেষ্টা করো।",
+            )
+            message_ids.append(message.message_id)
+        elif failed:
+            message = await bot.send_message(
+                chat_id=chat_id,
+                text=f"⚠️ {failed}টা ভিডিও পাঠানো যায়নি, বাকিগুলো এসেছে।",
+            )
+            message_ids.append(message.message_id)
+
+        # নির্দিষ্ট সময় পর শুধু চ্যাটের কপিগুলো মুছে যাবে।
+        # ডেটাবেসে থাকা আপলোড করা ভিডিও একটাও মোছা হবে না।
+        if VIDEO_AUTO_REMOVE_SECONDS > 0:
+            await asyncio.sleep(VIDEO_AUTO_REMOVE_SECONDS)
+    except asyncio.CancelledError:
+        await _delete_chat_messages(bot, chat_id, message_ids)
+        raise
+    except Exception as exc:
+        logger.warning("Video watch session failed: %s", exc)
+        try:
+            message = await bot.send_message(
+                chat_id=chat_id,
+                text="❌ কিছু একটা সমস্যা হয়েছে — আবার ▶️ Play চাপ দাও।",
+            )
+            message_ids.append(message.message_id)
+        except Exception:
+            pass
+        await asyncio.sleep(min(10, VIDEO_AUTO_REMOVE_SECONDS))
+    finally:
+        current = _watch_sessions.get(chat_id)
+        if current and current.get("token") == token:
+            _watch_sessions.pop(chat_id, None)
+            await _delete_chat_messages(bot, chat_id, message_ids)
+
+
+async def start_video_watch_session(bot, chat_id, prompt_message_id=None):
+    """নতুন Play সেশন শুরু করো; আগেরটা থাকলে সেটা বন্ধ করে দাও।"""
+    old = _watch_sessions.pop(chat_id, None)
+    if old:
+        old_task = old.get("task")
+        if old_task and not old_task.done():
+            old_task.cancel()
+            try:
+                await old_task
+            except asyncio.CancelledError:
+                pass
+            except Exception:
+                pass
+    token = uuid.uuid4().hex
+    task = asyncio.create_task(
+        _run_video_watch_session(bot, chat_id, prompt_message_id, token)
+    )
+    _watch_sessions[chat_id] = {"task": task, "token": token}
+    return task
 
 
 async def handle_video_upload(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -1103,7 +1295,7 @@ async def handle_video_upload(update: Update, context: ContextTypes.DEFAULT_TYPE
             return  # গ্রুপে অন্যের ভিডিও — চুপ থাকো, জমাও কোরো না
         await message.reply_text(
             "🙏 দুঃখিত, শুধু অ্যাডমিনই এই বটে ভিডিও আপলোড করতে পারে।\n"
-            "তুমি \"🎬 ভিডিও দেখুন\" থেকে ভিডিও দেখতে পারো, আর ভিডিওর "
+            "তুমি \"🎬 ভিডিও\" → ▶️ Play চাপ দিয়ে ভিডিও দেখতে পারো, আর ভিডিওর "
             "লিংক পাঠালে ডাউনলোড করে দেব।",
             reply_markup=main_menu(user_id),
         )
@@ -1154,7 +1346,7 @@ async def handle_video_upload(update: Update, context: ContextTypes.DEFAULT_TYPE
             f"✅ অটো আপলোড হয়ে গেছে!\n\n"
             f"🔢 নম্বর: #{video_id}\n"
             f"🎬 নাম: {title}\n\n"
-            "এখন সবাই \"🎬 ভিডিও দেখুন\" থেকে এটা দেখতে পারবে।\n"
+            "এখন সবাই \"🎬 ভিডিও\" → ▶️ Play চাপ দিয়ে এটা দেখতে পারবে।\n"
             "নাম বদলাতে বা ডিলিট করতে ⚙️ অ্যাডমিন প্যানেল → 🎬 ভিডিও ম্যানেজ।",
             reply_markup=main_menu(user_id),
         )
@@ -1163,7 +1355,7 @@ async def handle_video_upload(update: Update, context: ContextTypes.DEFAULT_TYPE
             f"✅ ভিডিও জমা হয়েছে!\n\n"
             f"🔢 নম্বর: #{video_id}\n"
             f"🎬 নাম: {title}\n\n"
-            "এখন সবাই \"🎬 ভিডিও দেখুন\" থেকে এটা দেখতে পারবে।\n"
+            "এখন সবাই \"🎬 ভিডিও\" → ▶️ Play চাপ দিয়ে এটা দেখতে পারবে।\n"
             "নাম বদলাতে বা ডিলিট করতে ⚙️ অ্যাডমিন প্যানেল → 🎬 ভিডিও ম্যানেজ।",
             reply_markup=main_menu(user_id),
         )
@@ -1436,92 +1628,19 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     data = query.data or ""
     chat_id = query.message.chat_id if query.message else query.from_user.id
 
-    if data.startswith("list:"):
-        try:
-            page = max(0, int(data.split(":", 1)[1]))
-        except ValueError:
-            page = 0
-        await query.answer()
-        markup, total = video_list_markup(page)
-        if markup is None:
-            await query.edit_message_text(EMPTY_VIDEOS_TEXT)
-            return
-        await query.edit_message_text(
-            video_list_text(page, total), reply_markup=markup
+    if data == "videos:play" or data.startswith(
+        ("list:", "watch:", "play:")
+    ):
+        # নতুন নিয়মে একটাই ▶️ Play: আগে অ্যাড, তারপর সব ভিডিও
+        # একসাথে, ৩০ সেকেন্ড পর চ্যাটের কপি অটো-রিমুভ।
+        # পুরনো লিস্ট/ভিডিও বাটন চাপলেও এই একই নিয়ম চলবে।
+        await query.answer("▶️ Play হচ্ছে...")
+        prompt_message_id = (
+            query.message.message_id if query.message else None
         )
-        return
-
-    if data.startswith("watch:"):
-        try:
-            video_id = int(data.split(":", 1)[1])
-        except ValueError:
-            await query.answer("❌ ভিডিওটা পাওয়া যায়নি।", show_alert=True)
-            return
-        row = get_video(video_id)
-        if row is None:
-            await query.answer(
-                "❌ এই ভিডিওটা আর নেই, হয়তো ডিলিট করা হয়েছে।", show_alert=True
-            )
-            return
-        title = row[2]
-        ad_link = next_ad_link()
-        if not ad_link:
-            # কোনো অ্যাড লিংক নেই — ভিডিও সরাসরি পাঠিয়ে দাও।
-            await query.answer("▶️ ভিডিও চালু হচ্ছে...")
-            try:
-                await send_watch_video(context.bot, chat_id, video_id)
-            except Exception as exc:
-                logger.warning("Watch video send failed: %s", exc)
-                await context.bot.send_message(
-                    chat_id=chat_id,
-                    text="❌ ভিডিওটা পাঠানো যায়নি — একটু পরে আবার চেষ্টা করো।",
-                )
-            return
-        # অ্যাড গেট: অ্যাড বাটন + ভিডিও চালু করার বাটন।
-        # "ভিডিও চালু করুন" চাপলেই ভিডিও খুলবে — অ্যাডে ক্লিক
-        # করা হোক বা না হোক, জোর করে ক্লিক করানো হয় না।
-        await query.answer()
-        markup = InlineKeyboardMarkup(
-            [
-                [InlineKeyboardButton("🔗 অ্যাড দেখুন", url=ad_link)],
-                [
-                    InlineKeyboardButton(
-                        "▶️ ভিডিও চালু করুন", callback_data=f"play:{video_id}"
-                    )
-                ],
-            ]
+        await start_video_watch_session(
+            context.bot, chat_id, prompt_message_id
         )
-        await context.bot.send_message(
-            chat_id=chat_id,
-            text=(
-                f"🎬 {title}\n\n"
-                "📢 ভিডিওটি চালু করার আগে একটি অ্যাড দেখানো হচ্ছে।\n"
-                "নিচের \"▶️ ভিডিও চালু করুন\" বাটনে চাপ দিলেই ভিডিও খুলে যাবে।"
-            ),
-            reply_markup=markup,
-        )
-        return
-
-    if data.startswith("play:"):
-        try:
-            video_id = int(data.split(":", 1)[1])
-        except ValueError:
-            await query.answer("❌ ভিডিওটা পাওয়া যায়নি।", show_alert=True)
-            return
-        if get_video(video_id) is None:
-            await query.answer(
-                "❌ এই ভিডিওটা আর নেই, হয়তো ডিলিট করা হয়েছে।", show_alert=True
-            )
-            return
-        await query.answer("▶️ ভিডিও চালু হচ্ছে...")
-        try:
-            await send_watch_video(context.bot, chat_id, video_id)
-        except Exception as exc:
-            logger.warning("Watch video send failed: %s", exc)
-            await context.bot.send_message(
-                chat_id=chat_id,
-                text="❌ ভিডিওটা পাঠানো যায়নি — একটু পরে আবার চেষ্টা করো।",
-            )
         return
 
     # এরপরের সবকিছু শুধু অ্যাডমিনের জন্য।
