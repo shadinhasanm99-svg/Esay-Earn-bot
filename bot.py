@@ -807,6 +807,25 @@ def set_new_video_notify(enabled):
     set_setting("new_video_notify", "1" if enabled else "0")
 
 
+# সময়ের সেটিংস অ্যাডমিন প্যানেল থেকে বদলানো যায় — কোড/ফাইল
+# আবার আপলোড করতে হয় না। ডিফল্ট: অটো-ডিলিট ৫ মিনিট,
+# অ্যাডের পর ভিডিও আসতে ৫ সেকেন্ড।
+def get_auto_remove_seconds():
+    try:
+        return max(30, min(3600, int(get_setting(
+            "auto_remove_seconds", str(VIDEO_AUTO_REMOVE_SECONDS)))))
+    except (TypeError, ValueError):
+        return VIDEO_AUTO_REMOVE_SECONDS
+
+
+def get_ad_delay_seconds():
+    try:
+        return max(0, min(60, int(get_setting(
+            "ad_delay_seconds", str(VIDEO_AD_DELAY_SECONDS)))))
+    except (TypeError, ValueError):
+        return VIDEO_AD_DELAY_SECONDS
+
+
 def bn_num(number):
     """সংখ্যা বাংলায়: 5 -> ৫।"""
     return str(number).translate(str.maketrans("0123456789", "০১২৩৪৫৬৭৮৯"))
@@ -964,7 +983,10 @@ def next_ad_link():
     global _ad_rotation_counter
     links = get_ad_links()
     if not links:
-        return ""
+        # তালিকা খালি/ক্যাশ সমস্যা হলেও প্রতিবার অ্যাড আসতেই হবে —
+        # শাদিনের বীজ লিংকগুলোই ঘুরিয়ে দেখাও।
+        logger.warning("ad_links empty, using seed links")
+        links = [(0, url) for url in SEED_AD_LINKS]
     # গণনাটা মেমরিতে থাকে — আগে প্রতিবার প্লে চাপলে ডেটাবেসে
     # পড়া+লেখা দুটোই করতে হতো। সংরক্ষণটা পেছনে থ্রেডে হয়,
     # জবাব আটকায় না।
@@ -1312,6 +1334,30 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 reply_markup=main_menu(user_id),
             )
             return
+        if awaiting in ("auto_remove_minutes", "ad_delay_seconds"):
+            digits = "".join(ch for ch in text if ch.isdigit())
+            if not digits:
+                context.user_data["awaiting"] = awaiting
+                await update.message.reply_text(
+                    "❌ শুধু সংখ্যা লিখে পাঠাও (যেমন: 5), অথবা বাতিল লিখো।"
+                )
+                return
+            value = int(digits)
+            if awaiting == "auto_remove_minutes":
+                value = max(1, min(60, value))
+                set_setting("auto_remove_seconds", str(value * 60))
+                await update.message.reply_text(
+                    f"✅ অটো-ডিলিট সময় এখন {value} মিনিট।",
+                    reply_markup=main_menu(user_id),
+                )
+            else:
+                value = max(0, min(60, value))
+                set_setting("ad_delay_seconds", str(value))
+                await update.message.reply_text(
+                    f"✅ অ্যাডের পর ভিডিও এখন {value} সেকেন্ডে আসবে।",
+                    reply_markup=main_menu(user_id),
+                )
+            return
         if awaiting == "broadcast":
             if not get_all_user_ids():
                 await update.message.reply_text(
@@ -1384,7 +1430,7 @@ EMPTY_VIDEOS_TEXT = (
 
 
 def video_auto_remove_text():
-    seconds = int(VIDEO_AUTO_REMOVE_SECONDS)
+    seconds = int(get_auto_remove_seconds())
     bn = str.maketrans("0123456789", "০১২৩৪৫৬৭৮৯")
     if seconds % 60 == 0:
         return f"{str(seconds // 60).translate(bn)} মিনিট"
@@ -1426,7 +1472,7 @@ async def show_video_play_prompt(send_func):
     if chat_id and message_id:
         record_pending_deletes(
             chat_id, [message_id],
-            time.time() + VIDEO_AUTO_REMOVE_SECONDS,
+            time.time() + get_auto_remove_seconds(),
         )
 
 
@@ -1452,14 +1498,15 @@ def record_pending_deletes(chat_id, message_ids, delete_at):
         return
     conn = db_connect()
     try:
-        for row in rows:
-            conn.execute(
-                "INSERT INTO pending_deletes (chat_id, message_id, delete_at) "
-                "VALUES (?, ?, ?) "
-                "ON CONFLICT(chat_id, message_id) "
-                "DO UPDATE SET delete_at = excluded.delete_at",
-                row,
-            )
+        placeholders = ",".join("(?, ?, ?)" for _ in rows)
+        params = [value for row in rows for value in row]
+        conn.execute(
+            "INSERT INTO pending_deletes (chat_id, message_id, delete_at) "
+            f"VALUES {placeholders} "
+            "ON CONFLICT(chat_id, message_id) "
+            "DO UPDATE SET delete_at = excluded.delete_at",
+            params,
+        )
         conn.commit()
         logger.info(
             "pending_deletes recorded: chat=%s count=%s delete_at=%s",
@@ -1482,12 +1529,12 @@ def forget_pending_deletes(chat_id, message_ids):
         return
     conn = db_connect()
     try:
-        for row in rows:
-            conn.execute(
-                "DELETE FROM pending_deletes "
-                "WHERE chat_id = ? AND message_id = ?",
-                row,
-            )
+        placeholders = ",".join("?" for _ in rows)
+        conn.execute(
+            "DELETE FROM pending_deletes "
+            f"WHERE chat_id = ? AND message_id IN ({placeholders})",
+            [chat_id] + [row[1] for row in rows],
+        )
         conn.commit()
     except Exception as exc:
         logger.warning("forget_pending_deletes failed: %s", exc)
@@ -1648,7 +1695,7 @@ async def _send_all_watch_videos(bot, chat_id, message_ids=None,
     if not rows:
         return message_ids, 0, 0
     if delete_at is None:
-        delete_at = time.time() + VIDEO_AUTO_REMOVE_SECONDS
+        delete_at = time.time() + get_auto_remove_seconds()
 
     sent = 0
     failed = 0
@@ -1735,7 +1782,7 @@ async def _run_video_watch_session(
     # কপিগুলো কখন মুছবে — হিসাবটা ডেটাবেসে লেখা থাকে বলে এই
     # সেশন/বট restart হয়ে গেলেও sweeper ঠিক সময়ে মুছে দেবে।
     delete_at = (
-        time.time() + delay_seconds + VIDEO_AUTO_REMOVE_SECONDS
+        time.time() + delay_seconds + get_auto_remove_seconds()
     )
     if prompt_message_id:
         message_ids.append(prompt_message_id)
@@ -1749,9 +1796,9 @@ async def _run_video_watch_session(
             message_ids.append(message.message_id)
             record_pending_deletes(
                 chat_id, [message.message_id],
-                time.time() + VIDEO_AUTO_REMOVE_SECONDS,
+                time.time() + get_auto_remove_seconds(),
             )
-            await asyncio.sleep(VIDEO_AUTO_REMOVE_SECONDS)
+            await asyncio.sleep(get_auto_remove_seconds())
             return
 
         if delay_seconds > 0:
@@ -1782,8 +1829,8 @@ async def _run_video_watch_session(
         # ডেটাবেসে থাকা আপলোড করা ভিডিও একটাও মোছা হবে না।
         # এই ঘুমটা ভেঙে গেলেও (restart) pending_deletes-এর
         # হিসাব থেকে sweeper মুছে দেবে।
-        if VIDEO_AUTO_REMOVE_SECONDS > 0:
-            await asyncio.sleep(VIDEO_AUTO_REMOVE_SECONDS)
+        if get_auto_remove_seconds() > 0:
+            await asyncio.sleep(get_auto_remove_seconds())
     except asyncio.CancelledError:
         await _delete_chat_messages(bot, chat_id, message_ids)
         raise
@@ -1797,11 +1844,11 @@ async def _run_video_watch_session(
             message_ids.append(message.message_id)
             record_pending_deletes(
                 chat_id, [message.message_id],
-                time.time() + min(10, VIDEO_AUTO_REMOVE_SECONDS),
+                time.time() + min(10, get_auto_remove_seconds()),
             )
         except Exception:
             pass
-        await asyncio.sleep(min(10, VIDEO_AUTO_REMOVE_SECONDS))
+        await asyncio.sleep(min(10, get_auto_remove_seconds()))
     finally:
         current = _watch_sessions.get(chat_id)
         if current and current.get("token") == token:
@@ -1874,7 +1921,7 @@ async def show_video_ad_gate(bot, chat_id, prompt_message_id=None):
         if empty_message_id:
             record_pending_deletes(
                 chat_id, [empty_message_id],
-                time.time() + VIDEO_AUTO_REMOVE_SECONDS,
+                time.time() + get_auto_remove_seconds(),
             )
         return
     ad_link = next_ad_link()
@@ -1884,36 +1931,35 @@ async def show_video_ad_gate(bot, chat_id, prompt_message_id=None):
     text = (
         "▶️ প্লে করুন\n\n"
         "নিচের ▶️ প্লে করুন চাপ দাও — অ্যাড খুলবে।\n"
-        f"{int(VIDEO_AD_DELAY_SECONDS)} সেকেন্ড পর সব ভিডিও একসাথে "
+        f"{int(get_ad_delay_seconds())} সেকেন্ড পর সব ভিডিও একসাথে "
         "এসে পড়বে, ব্যাক দিয়ে বটে এসে দেখবে।"
     )
     markup = InlineKeyboardMarkup(
         [[InlineKeyboardButton("▶️ প্লে করুন", url=ad_link)]]
     )
-    edited = False
-    if prompt_message_id:
+    # গেটটা সবসময় নতুন মেসেজ হিসেবে পাঠাও — পুরনো প্রম্পট
+    # edit করলে দ্বিতীয়বার অ্যাড বাটন চোখে পড়ে না / edit
+    # fail হলে অ্যাডই আসে না। নতুন মেসেজে প্রতিবার আসবে।
+    message = await bot.send_message(
+        chat_id=chat_id, text=text, reply_markup=markup
+    )
+    gate_message_id = message.message_id
+    logger.info("ad gate shown chat=%s msg=%s", chat_id, gate_message_id)
+    if prompt_message_id and prompt_message_id != gate_message_id:
+        # পুরনো প্রম্পটটা সরিয়ে দাও, হিসাব থেকেও বাদ।
+        forget_pending_deletes(chat_id, [prompt_message_id])
         try:
-            await bot.edit_message_text(
-                chat_id=chat_id,
-                message_id=prompt_message_id,
-                text=text,
-                reply_markup=markup,
+            await bot.delete_message(
+                chat_id=chat_id, message_id=prompt_message_id
             )
-            edited = True
-        except Exception as exc:
-            logger.debug("Watch gate edit failed: %s", exc)
-    gate_message_id = prompt_message_id
-    if not edited:
-        message = await bot.send_message(
-            chat_id=chat_id, text=text, reply_markup=markup
-        )
-        gate_message_id = message.message_id
+        except Exception:
+            pass
     # ৫ সেকেন্ড পর সব ভিডিও অটোমেটিক এসে পড়বে।
     await start_video_watch_session(
         bot,
         chat_id,
         gate_message_id,
-        delay_seconds=VIDEO_AD_DELAY_SECONDS,
+        delay_seconds=get_ad_delay_seconds(),
     )
 
 
@@ -2131,6 +2177,14 @@ def admin_panel_markup():
                 callback_data="admin:notifytoggle",
             )],
             [InlineKeyboardButton("🎬 ভিডিও ম্যানেজ", callback_data="admin:videos:0")],
+            [InlineKeyboardButton(
+                f"🗑 অটো-ডিলিট সময়: {get_auto_remove_seconds() // 60} মিনিট",
+                callback_data="admin:autodelete",
+            )],
+            [InlineKeyboardButton(
+                f"⏳ অ্যাডের পর ভিডিও: {get_ad_delay_seconds()} সেকেন্ড",
+                callback_data="admin:addelay",
+            )],
             [InlineKeyboardButton("📊 Stats", callback_data="admin:stats")],
             [InlineKeyboardButton("👥 Users", callback_data="admin:users")],
             [InlineKeyboardButton("📢 Broadcast", callback_data="admin:broadcast")],
@@ -2455,6 +2509,26 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
                     else "নতুন ভিডিও দিলে আর নোটিফিকেশন যাবে না।"
                 ),
                 reply_markup=admin_panel_markup(),
+            )
+        elif action == "autodelete":
+            context.user_data["awaiting"] = "auto_remove_minutes"
+            await context.bot.send_message(
+                chat_id=chat_id,
+                text=(
+                    f"🗑 এখন অটো-ডিলিট সময়: {get_auto_remove_seconds() // 60} মিনিট\n\n"
+                    "কত মিনিট পর চ্যাটের ভিডিও কপি মুছবে, শুধু সংখ্যাটা লিখে পাঠাও (যেমন: 5)।\n"
+                    "বাতিল করতে লিখো: বাতিল"
+                ),
+            )
+        elif action == "addelay":
+            context.user_data["awaiting"] = "ad_delay_seconds"
+            await context.bot.send_message(
+                chat_id=chat_id,
+                text=(
+                    f"⏳ এখন অ্যাডের পর ভিডিও আসে: {get_ad_delay_seconds()} সেকেন্ডে\n\n"
+                    "কত সেকেন্ড পর ভিডিও আসবে, শুধু সংখ্যাটা লিখে পাঠাও (যেমন: 5)।\n"
+                    "বাতিল করতে লিখো: বাতিল"
+                ),
             )
         elif action == "stats":
             await query.edit_message_text(stats_text())
@@ -2809,6 +2883,9 @@ def main():
         )
     )
     application.add_handler(MessageHandler(filters.PHOTO, handle_photo))
+    async def _on_error(update, context):
+        logger.warning("handler error: %s", context.error)
+    application.add_error_handler(_on_error)
     application.add_handler(
         MessageHandler(filters.TEXT & ~filters.COMMAND, handle_text)
     )
