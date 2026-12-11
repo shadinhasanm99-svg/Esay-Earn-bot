@@ -28,9 +28,22 @@ YouTube, TikTok, Facebook বা Instagram ভিডিওর লিংক প�
     (ফাইলটায় রিপ্লাই দিয়ে /importusers লিখো, অথবা ফাইল
     পাঠানোর সময় ক্যাপশনে /importusers লিখো)
   * /stats — মোট ডাউনলোড + মোট ইউজার দেখো
-  ইউজারের তালিকা bot_data.db ফাইলে থাকে — Render free-তে
-  restart/redeploy হলে ফাইলটা মুছে যেতে পারে, তাই মাঝে মাঝে
-  /exportusers দিয়ে ব্যাকআপ নিয়ে রাখো।
+  ইউজারের তালিকা এখন Turso (অনলাইন ডেটাবেস)-এ থাকে — Render
+  restart/redeploy হলেও আর মুছে যাবে না। Turso সেট না করা
+  থাকলে আগের মতো bot_data.db ফাইলে থাকে (সেটা restart-এ
+  মুছে যেতে পারে), তাই /exportusers দিয়ে ব্যাকআপ রাখো,
+  /importusers দিয়ে ফিরিয়ে আনো।
+
+৫. Turso সেটআপ (একবারই করতে হবে — তারপর ইউজার লিস্ট আর
+   কখনো মুছবে না):
+   - turso.tech খুলে GitHub দিয়ে লগইন করো।
+   - Dashboard → Create Database → নাম দাও video-bot-users → Create।
+   - Database খুলে URL আর Token কপি করো (Connect → Python)।
+   - Render-এ Service খুলে Environment-এ ২টা যোগ করো:
+       TURSO_DATABASE_URL = ডেটাবেসের URL (libsql://... দিয়ে শুরু)
+       TURSO_AUTH_TOKEN   = টোকেন
+   - Deploy চাপো। তারপর বটে /stats লিখলে দেখাবে
+     "সংরক্ষণ: Turso (স্থায়ী)" — মানে ঠিক হয়েছে।
 
 Render FREE Web Service-এ চলে: $PORT-এ Flask health server।
 
@@ -91,6 +104,11 @@ try:
 except ImportError:  # requirements.txt-এ yt-dlp না থাকলে বট তবুও চলবে
     yt_dlp = None
 
+try:
+    import libsql
+except ImportError:  # Turso না থাকলে আগের মতো SQLite ফাইলে চলবে
+    libsql = None
+
 from flask import Flask
 from telegram import (
     KeyboardButton,
@@ -138,15 +156,54 @@ MAIN_MENU = ReplyKeyboardMarkup(
 
 
 # ---------------- ইউজার তালিকা (অ্যাডমিন কমান্ডের জন্য) ----------------
-# বট যারা ব্যবহার করে, তাদের ID bot_data.db-তে থাকে — /broadcast,
-# /users, /exportusers এটাই ব্যবহার করে। Render free-তে
-# restart/redeploy হলে ফাইলটা মুছে যেতে পারে, তাই /exportusers
-# দিয়ে ব্যাকআপ রাখো, /importusers দিয়ে ফিরিয়ে আনো।
+# বট যারা ব্যবহার করে, তাদের ID Turso (অনলাইন ডেটাবেস)-এ থাকে —
+# Render restart/redeploy হলেও আর মুছে যাবে না। Turso সেট না করা
+# থাকলে আগের মতো bot_data.db ফাইলে থাকে (restart-এ মুছে যেতে
+# পারে), তাই /exportusers দিয়ে ব্যাকআপ রাখো, /importusers দিয়ে
+# ফিরিয়ে আনো।
 DB_PATH = os.environ.get("DB_PATH", "bot_data.db")
+TURSO_DATABASE_URL = os.environ.get("TURSO_DATABASE_URL", "")
+TURSO_AUTH_TOKEN = os.environ.get("TURSO_AUTH_TOKEN", "")
+# Turso-তে একবার যাওয়া না গেলে (ভুল URL/token বা নেট সমস্যা)
+# বাকি সময়টায় ফাইলে চলবে — বট বন্ধ হবে না।
+_turso_unreachable = False
+
+
+def db_connect():
+    """ইউজার তালিকার ডেটাবেসে কানেকশন দাও.
+
+    Turso সেট করা থাকলে (URL + token) অনলাইন ডেটাবেসে যায় —
+    Render restart হলেও ডেটা থাকে। না থাকলে আগের মতো
+    SQLite ফাইলে যায়। Turso-তে যাওয়া না গেলে বট বন্ধ না হয়ে
+    আপাতত ফাইলে চলে, আর /stats-এ সেটা দেখিয়ে দেয়।
+    """
+    global _turso_unreachable
+    if TURSO_DATABASE_URL and libsql is not None and not _turso_unreachable:
+        try:
+            conn = libsql.connect(
+                TURSO_DATABASE_URL, auth_token=TURSO_AUTH_TOKEN or ""
+            )
+            conn.execute("SELECT 1").fetchone()
+            return conn
+        except Exception as exc:
+            _turso_unreachable = True
+            logger.warning("Turso-te jawa jayni (%s) — apatoto file-e cholche", exc)
+    return sqlite3.connect(DB_PATH)
+
+
+def db_storage_label():
+    """ইউজার তালিকা কোথায় থাকছে, /stats-এ দেখানোর জন্য।"""
+    if TURSO_DATABASE_URL and libsql is not None:
+        if _turso_unreachable:
+            return "⚠️ Turso-তে যাওয়া যায়নি, আপাতত ফাইলে চলছে"
+        return "Turso (স্থায়ী ✅)"
+    if TURSO_DATABASE_URL and libsql is None:
+        return "⚠️ Turso সেট করা, কিন্তু libsql ইনস্টল হয়নি"
+    return "অস্থায়ী ফাইল ⚠️ (restart-এ মুছে যেতে পারে)"
 
 
 def init_db():
-    conn = sqlite3.connect(DB_PATH)
+    conn = db_connect()
     try:
         conn.execute(
             "CREATE TABLE IF NOT EXISTS users ("
@@ -161,7 +218,7 @@ def init_db():
 def track_user(user):
     if user is None:
         return
-    conn = sqlite3.connect(DB_PATH)
+    conn = db_connect()
     try:
         conn.execute(
             "INSERT INTO users (user_id, username, first_name, joined_at) "
@@ -183,7 +240,7 @@ def track_user(user):
 
 
 def get_all_user_ids():
-    conn = sqlite3.connect(DB_PATH)
+    conn = db_connect()
     try:
         rows = conn.execute("SELECT user_id FROM users ORDER BY user_id").fetchall()
         return [row[0] for row in rows]
@@ -192,7 +249,7 @@ def get_all_user_ids():
 
 
 def get_user_count():
-    conn = sqlite3.connect(DB_PATH)
+    conn = db_connect()
     try:
         row = conn.execute("SELECT COUNT(*) FROM users").fetchone()
         return row[0] if row else 0
@@ -201,7 +258,7 @@ def get_user_count():
 
 
 def get_recent_users(limit=20):
-    conn = sqlite3.connect(DB_PATH)
+    conn = db_connect()
     try:
         return conn.execute(
             "SELECT user_id, username, first_name FROM users "
@@ -500,6 +557,7 @@ async def cmd_stats(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(
         f"📊 {BOT_NAME} — Stats\n\n"
         f"👥 মোট ইউজার: {get_user_count()}\n"
+        f"💾 সংরক্ষণ: {db_storage_label()}\n"
         f"📥 মোট ভিডিও ডাউনলোড হয়েছে: {_total_downloads}"
     )
 
@@ -600,14 +658,16 @@ async def cmd_importusers(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 line = line.strip()
                 if line.isdigit():
                     ids.append(int(line))
-        conn = sqlite3.connect(DB_PATH)
+        conn = db_connect()
         try:
+            before = conn.execute("SELECT COUNT(*) FROM users").fetchone()[0]
             conn.executemany(
                 "INSERT OR IGNORE INTO users (user_id) VALUES (?)",
                 [(uid,) for uid in ids],
             )
-            imported = conn.total_changes
             conn.commit()
+            after = conn.execute("SELECT COUNT(*) FROM users").fetchone()[0]
+            imported = after - before
         finally:
             conn.close()
         await update.message.reply_text(
