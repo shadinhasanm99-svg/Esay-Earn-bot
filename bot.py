@@ -153,6 +153,8 @@ logging.basicConfig(
     level=logging.INFO,
 )
 logger = logging.getLogger(__name__)
+# httpx-এর INFO লগে বট টোকেনসহ পুরো URL ছাপা হয় — বন্ধ রাখো।
+logging.getLogger("httpx").setLevel(logging.WARNING)
 
 # ---------------- Config (env থেকে, file-এ কখনো টোকেন লিখবে না) ----------------
 
@@ -1436,7 +1438,7 @@ async def show_video_play_prompt(send_func):
 # কপি মুছে যায়, আর পেছনে একটা sweeper প্রতি ৩০ সেকেন্ডে
 # মেয়াদ হওয়া কপি মুছে দেয়। শুধু চ্যাটের মেসেজ মোছে —
 # ডেটাবেসের আপলোড করা ভিডিও কখনো মোছা হয় না।
-PENDING_DELETE_SWEEP_SECONDS = 30
+PENDING_DELETE_SWEEP_SECONDS = 15
 
 
 def record_pending_deletes(chat_id, message_ids, delete_at):
@@ -1450,14 +1452,19 @@ def record_pending_deletes(chat_id, message_ids, delete_at):
         return
     conn = db_connect()
     try:
-        conn.executemany(
-            "INSERT INTO pending_deletes (chat_id, message_id, delete_at) "
-            "VALUES (?, ?, ?) "
-            "ON CONFLICT(chat_id, message_id) "
-            "DO UPDATE SET delete_at = excluded.delete_at",
-            rows,
-        )
+        for row in rows:
+            conn.execute(
+                "INSERT INTO pending_deletes (chat_id, message_id, delete_at) "
+                "VALUES (?, ?, ?) "
+                "ON CONFLICT(chat_id, message_id) "
+                "DO UPDATE SET delete_at = excluded.delete_at",
+                row,
+            )
         conn.commit()
+        logger.info(
+            "pending_deletes recorded: chat=%s count=%s delete_at=%s",
+            chat_id, len(rows), int(delete_at),
+        )
     except Exception as exc:
         logger.warning("record_pending_deletes failed: %s", exc)
     finally:
@@ -1475,11 +1482,12 @@ def forget_pending_deletes(chat_id, message_ids):
         return
     conn = db_connect()
     try:
-        conn.executemany(
-            "DELETE FROM pending_deletes "
-            "WHERE chat_id = ? AND message_id = ?",
-            rows,
-        )
+        for row in rows:
+            conn.execute(
+                "DELETE FROM pending_deletes "
+                "WHERE chat_id = ? AND message_id = ?",
+                row,
+            )
         conn.commit()
     except Exception as exc:
         logger.warning("forget_pending_deletes failed: %s", exc)
@@ -1501,6 +1509,19 @@ def get_due_pending_deletes(now=None):
     except Exception as exc:
         logger.warning("get_due_pending_deletes failed: %s", exc)
         return []
+    finally:
+        conn.close()
+
+
+def get_pending_delete_count():
+    conn = db_connect()
+    try:
+        row = conn.execute(
+            "SELECT COUNT(*) FROM pending_deletes"
+        ).fetchone()
+        return int(row[0]) if row else 0
+    except Exception:
+        return -1
     finally:
         conn.close()
 
@@ -1527,15 +1548,18 @@ async def _delete_one_chat_message(bot, chat_id, message_id):
     সাময়িক সমস্যা (নেট/Flood) হলে হিসাবটা থেকে যায় — sweeper
     পরে আবার চেষ্টা করবে। Returns True যদি কাজ শেষ হয়ে থাকে।
     """
+    # আগে হিসাব থেকে সরিয়ে "দাবি" করো — সেশন আর sweeper একই
+    # মেসেজ একসাথে মোছার চেষ্টা করলে একটা 400 খায়, সেটা বন্ধ হবে।
+    forget_pending_deletes(chat_id, [message_id])
     try:
         await bot.delete_message(chat_id=chat_id, message_id=message_id)
     except Exception as exc:
         if _delete_is_permanent_failure(exc):
-            forget_pending_deletes(chat_id, [message_id])
             return True
-        logger.debug("Watch message delete failed (retry hobe): %s", exc)
+        logger.warning("Watch message delete failed chat=%s msg=%s: %s", chat_id, message_id, exc)
+        # সাময়িক সমস্যা হলে ১ মিনিট পর আবার চেষ্টার জন্য ফিরিয়ে রাখো।
+        record_pending_deletes(chat_id, [message_id], time.time() + 60)
         return False
-    forget_pending_deletes(chat_id, [message_id])
     return True
 
 
@@ -1550,6 +1574,8 @@ async def _delete_chat_messages(bot, chat_id, message_ids):
 async def sweep_pending_deletes(bot, now=None):
     """মেয়াদ পেরোনো সব চ্যাট কপি মুছে দাও। কয়টা মুছলো ফেরত দেয়।"""
     due = get_due_pending_deletes(now)
+    if due:
+        logger.info("pending_deletes sweep: %s due", len(due))
     done = 0
     for chat_id, message_id in due:
         if await _delete_one_chat_message(bot, chat_id, message_id):
@@ -1568,6 +1594,31 @@ async def _pending_delete_sweeper(bot):
         except Exception as exc:
             logger.warning("pending delete sweep failed: %s", exc)
         await asyncio.sleep(PENDING_DELETE_SWEEP_SECONDS)
+
+
+async def _delete_after_delay(bot, chat_id, message_ids, delay):
+    """ডেটাবেসের হিসাবের পাশাপাশি মেমরিতেও একটা টাইমার রাখো —
+    যেকোনো একটা পথ কাজ করলেই কপি মুছবে।"""
+    try:
+        await asyncio.sleep(max(0, delay))
+        await _delete_chat_messages(bot, chat_id, list(message_ids))
+    except asyncio.CancelledError:
+        raise
+    except Exception as exc:
+        logger.warning("delayed delete failed: %s", exc)
+
+
+def _schedule_delayed_delete(bot, chat_id, message_ids, delete_at):
+    ids = [int(m) for m in dict.fromkeys(message_ids) if m]
+    if not ids:
+        return
+    try:
+        asyncio.get_running_loop()
+    except RuntimeError:
+        return
+    asyncio.create_task(
+        _delete_after_delay(bot, chat_id, ids, delete_at - time.time())
+    )
 
 
 async def _post_init(application):
@@ -1612,6 +1663,7 @@ async def _send_all_watch_videos(bot, chat_id, message_ids=None,
     )
     message_ids.append(header.message_id)
     record_pending_deletes(chat_id, [header.message_id], delete_at)
+    _schedule_delayed_delete(bot, chat_id, [header.message_id], delete_at)
 
     for start in range(0, len(rows), 10):
         chunk = rows[start:start + 10]
@@ -1626,15 +1678,28 @@ async def _send_all_watch_videos(bot, chat_id, message_ids=None,
                     for _id, file_id, title, *_rest in chunk
                 ]
                 messages = await bot.send_media_group(
-                    chat_id=chat_id, media=media
+                    chat_id=chat_id, media=media,
+                    read_timeout=120, write_timeout=120,
+                    connect_timeout=30, pool_timeout=30,
                 )
                 album_ids = [m.message_id for m in messages]
                 message_ids.extend(album_ids)
                 record_pending_deletes(chat_id, album_ids, delete_at)
+                _schedule_delayed_delete(bot, chat_id, album_ids, delete_at)
                 increment_views_many([row[0] for row in chunk])
                 sent += len(chunk)
                 continue
             except Exception as exc:
+                if "timed out" in str(exc).lower() or "timeout" in type(exc).__name__.lower():
+                    # Timeout হলেও অ্যালবামটা Telegram-এ পৌঁছে যেতে
+                    # পারে — আবার পাঠালে ডুপ্লিকেট কপি আসবে যার
+                    # message_id জানা নেই, তাই অটো-ডিলিটও হবে না।
+                    # তাই এই অংশটা আবার পাঠানো হয় না।
+                    logger.warning(
+                        "Watch album timed out, not resending chunk: %s", exc
+                    )
+                    sent += len(chunk)
+                    continue
                 logger.warning(
                     "Watch album send failed, sending one by one: %s", exc
                 )
@@ -1651,6 +1716,9 @@ async def _send_all_watch_videos(bot, chat_id, message_ids=None,
                 message_ids.append(message.message_id)
                 record_pending_deletes(
                     chat_id, [message.message_id], delete_at
+                )
+                _schedule_delayed_delete(
+                    bot, chat_id, [message.message_id], delete_at
                 )
                 increment_views(video_id)
                 sent += 1
@@ -1963,7 +2031,8 @@ def stats_text():
         f"🎬 মোট ভিডিও: {total_videos}\n"
         f"👁 মোট ভিউ: {total_views}\n"
         f"📥 মোট ভিডিও ডাউনলোড হয়েছে: {_total_downloads}\n"
-        f"💾 সংরক্ষণ: {db_storage_label()}"
+        f"💾 সংরক্ষণ: {db_storage_label()}\n"
+        f"🗑 অটো-ডিলিটের অপেক্ষায়: {get_pending_delete_count()}টা মেসেজ"
     )
 
 
@@ -2702,6 +2771,10 @@ def main():
         ApplicationBuilder()
         .token(BOT_TOKEN)
         .concurrent_updates(True)
+        .read_timeout(60)
+        .write_timeout(120)
+        .connect_timeout(30)
+        .pool_timeout(30)
         # চালু হলেই pending_deletes sweeper: restart-এর আগে রয়ে
         # যাওয়া মেয়াদ-পেরোনো চ্যাট কপি সাথে সাথে মুছে যায়।
         .post_init(_post_init)
