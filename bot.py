@@ -12,7 +12,8 @@ YouTube, TikTok, Facebook বা Instagram ভিডিওর লিংক প�
 ৫ সেকেন্ড পর সব ভিডিও একসাথে অ্যালবাম আকারে এসে পড়ে,
 ব্যাক দিয়ে বটে এলেই দেখা যায়।
 "অ্যাড দেখুন" নামে কোনো বাটন থাকে না। ৫ মিনিট পর
-চ্যাটে পাঠানো কপিগুলো অটোমেটিক মুছে যায়, আবার দেখতে
+চ্যাটে পাঠানো কপিগুলো অটোমেটিক মুছে যায় (ডিলিটের হিসাব
+ডেটাবেসে থাকে বলে বট restart/redeploy হলেও মুছবে), আবার দেখতে
 আবার প্লে করুন চাপতে হয়। গুরুত্বপূর্ণ: অটো-রিমুভ
 শুধু চ্যাটের কপি মোছে — অ্যাডমিনের আপলোড করা আসল
 ভিডিওগুলো ডেটাবেস/লিস্ট থেকে কখনো মোছে না। অ্যাড লিংক
@@ -115,6 +116,7 @@ import shutil
 import sqlite3
 import tempfile
 import threading
+import time
 import uuid
 from datetime import datetime
 
@@ -307,6 +309,12 @@ def _ensure_tables(conn):
         "id INTEGER PRIMARY KEY AUTOINCREMENT, "
         "url TEXT NOT NULL, added_at TEXT)"
     )
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS pending_deletes ("
+        "chat_id INTEGER NOT NULL, message_id INTEGER NOT NULL, "
+        "delete_at REAL NOT NULL, "
+        "PRIMARY KEY (chat_id, message_id))"
+    )
     conn.commit()
 
 
@@ -453,6 +461,16 @@ def init_db():
             "CREATE TABLE IF NOT EXISTS ad_links ("
             "id INTEGER PRIMARY KEY AUTOINCREMENT, "
             "url TEXT NOT NULL, added_at TEXT)"
+        )
+        # চ্যাটের কপি অটো-ডিলিটের হিসাব ডেটাবেসে থাকে — বট
+        # restart/redeploy হলেও কোন মেসেজ কখন মুছতে হবে, সেটা
+        # হারায় না (আগে শুধু মেমরির টাইমারে ছিল বলে restart-এ
+        # কপিগুলো চ্যাটে রয়ে যেত)।
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS pending_deletes ("
+            "chat_id INTEGER NOT NULL, message_id INTEGER NOT NULL, "
+            "delete_at REAL NOT NULL, "
+            "PRIMARY KEY (chat_id, message_id))"
         )
         conn.commit()
         # আগের একটা-লিংক সেটিং থাকলে সেটা তালিকায় তুলে নাও।
@@ -1392,12 +1410,133 @@ def video_play_prompt_markup():
 async def show_video_play_prompt(send_func):
     total, _views = get_video_stats()
     if total == 0:
-        await send_func(EMPTY_VIDEOS_TEXT)
+        message = await send_func(EMPTY_VIDEOS_TEXT)
+    else:
+        message = await send_func(
+            video_play_prompt_text(total),
+            reply_markup=video_play_prompt_markup(),
+        )
+    # প্রম্পট মেসেজটাও অটো-ডিলিটের হিসাবে রাখো — প্লে না চাপলেও
+    # ৫ মিনিট পর চ্যাট থেকে মুছে যাবে। প্লে চাপলে সেশন একই
+    # মেসেজের সময়টা নতুন করে বসিয়ে দেয়।
+    chat_id = getattr(message, "chat_id", None)
+    message_id = getattr(message, "message_id", None)
+    if chat_id and message_id:
+        record_pending_deletes(
+            chat_id, [message_id],
+            time.time() + VIDEO_AUTO_REMOVE_SECONDS,
+        )
+
+
+# ---- চ্যাটের কপি অটো-ডিলিট: হিসাব ডেটাবেসে (pending_deletes) ----
+# আগে ডিলিটের টাইমার শুধু মেমরিতে (asyncio.sleep) ছিল — বট
+# restart/redeploy হলেই টাইমার আর message_id হারিয়ে যেত, কপি
+# চ্যাটে রয়ে যেত। এখন কোন মেসেজ কখন মুছতে হবে সেটা
+# pending_deletes টেবিলে লেখা থাকে: বট চালু হলেই মেয়াদ পেরোনো
+# কপি মুছে যায়, আর পেছনে একটা sweeper প্রতি ৩০ সেকেন্ডে
+# মেয়াদ হওয়া কপি মুছে দেয়। শুধু চ্যাটের মেসেজ মোছে —
+# ডেটাবেসের আপলোড করা ভিডিও কখনো মোছা হয় না।
+PENDING_DELETE_SWEEP_SECONDS = 30
+
+
+def record_pending_deletes(chat_id, message_ids, delete_at):
+    """এই চ্যাট মেসেজগুলো delete_at সময়ে মুছতে হবে বলে লিখে রাখো।"""
+    rows = [
+        (chat_id, int(message_id), float(delete_at))
+        for message_id in dict.fromkeys(message_ids)
+        if message_id
+    ]
+    if not rows:
         return
-    await send_func(
-        video_play_prompt_text(total),
-        reply_markup=video_play_prompt_markup(),
+    conn = db_connect()
+    try:
+        conn.executemany(
+            "INSERT INTO pending_deletes (chat_id, message_id, delete_at) "
+            "VALUES (?, ?, ?) "
+            "ON CONFLICT(chat_id, message_id) "
+            "DO UPDATE SET delete_at = excluded.delete_at",
+            rows,
+        )
+        conn.commit()
+    except Exception as exc:
+        logger.warning("record_pending_deletes failed: %s", exc)
+    finally:
+        conn.close()
+
+
+def forget_pending_deletes(chat_id, message_ids):
+    """ডিলিট হয়ে যাওয়া মেসেজের হিসাব টেবিল থেকে সরিয়ে দাও।"""
+    rows = [
+        (chat_id, int(message_id))
+        for message_id in dict.fromkeys(message_ids)
+        if message_id
+    ]
+    if not rows:
+        return
+    conn = db_connect()
+    try:
+        conn.executemany(
+            "DELETE FROM pending_deletes "
+            "WHERE chat_id = ? AND message_id = ?",
+            rows,
+        )
+        conn.commit()
+    except Exception as exc:
+        logger.warning("forget_pending_deletes failed: %s", exc)
+    finally:
+        conn.close()
+
+
+def get_due_pending_deletes(now=None):
+    """মেয়াদ পেরিয়ে যাওয়া (chat_id, message_id) জোড়ার তালিকা।"""
+    if now is None:
+        now = time.time()
+    conn = db_connect()
+    try:
+        return conn.execute(
+            "SELECT chat_id, message_id FROM pending_deletes "
+            "WHERE delete_at <= ? ORDER BY delete_at",
+            (float(now),),
+        ).fetchall()
+    except Exception as exc:
+        logger.warning("get_due_pending_deletes failed: %s", exc)
+        return []
+    finally:
+        conn.close()
+
+
+def _delete_is_permanent_failure(exc):
+    """মেসেজ আগেই মোছা/বেশি পুরনো হলে আর চেষ্টা করে লাভ নেই।"""
+    text = str(exc).lower()
+    return any(
+        hint in text
+        for hint in (
+            "message to delete not found",
+            "message can't be deleted",
+            "message cannot be deleted",
+            "chat not found",
+            "bot was blocked",
+            "user is deactivated",
+        )
     )
+
+
+async def _delete_one_chat_message(bot, chat_id, message_id):
+    """একটা চ্যাট কপি মোছো; হয়ে গেলে/আর সম্ভব না হলে হিসাব সরাও।
+
+    সাময়িক সমস্যা (নেট/Flood) হলে হিসাবটা থেকে যায় — sweeper
+    পরে আবার চেষ্টা করবে। Returns True যদি কাজ শেষ হয়ে থাকে।
+    """
+    try:
+        await bot.delete_message(chat_id=chat_id, message_id=message_id)
+    except Exception as exc:
+        if _delete_is_permanent_failure(exc):
+            forget_pending_deletes(chat_id, [message_id])
+            return True
+        logger.debug("Watch message delete failed (retry hobe): %s", exc)
+        return False
+    forget_pending_deletes(chat_id, [message_id])
+    return True
 
 
 async def _delete_chat_messages(bot, chat_id, message_ids):
@@ -1405,25 +1544,61 @@ async def _delete_chat_messages(bot, chat_id, message_ids):
     for message_id in dict.fromkeys(message_ids):
         if not message_id:
             continue
+        await _delete_one_chat_message(bot, chat_id, message_id)
+
+
+async def sweep_pending_deletes(bot, now=None):
+    """মেয়াদ পেরোনো সব চ্যাট কপি মুছে দাও। কয়টা মুছলো ফেরত দেয়।"""
+    due = get_due_pending_deletes(now)
+    done = 0
+    for chat_id, message_id in due:
+        if await _delete_one_chat_message(bot, chat_id, message_id):
+            done += 1
+    return done
+
+
+async def _pending_delete_sweeper(bot):
+    """পেছনে চলা sweeper: চালু হওয়ার সাথে সাথে একবার (restart-এর
+    আগে রয়ে যাওয়া কপি মুছতে), তারপর প্রতি ৩০ সেকেন্ডে।"""
+    while True:
         try:
-            await bot.delete_message(chat_id=chat_id, message_id=message_id)
+            await sweep_pending_deletes(bot)
+        except asyncio.CancelledError:
+            raise
         except Exception as exc:
-            logger.debug("Watch message delete failed: %s", exc)
+            logger.warning("pending delete sweep failed: %s", exc)
+        await asyncio.sleep(PENDING_DELETE_SWEEP_SECONDS)
 
 
-async def _send_all_watch_videos(bot, chat_id):
+async def _post_init(application):
+    """বট চালু হলেই অটো-ডিলিট sweeper শুরু করো।"""
+    application.bot_data["pending_delete_sweeper"] = asyncio.create_task(
+        _pending_delete_sweeper(application.bot)
+    )
+
+
+async def _send_all_watch_videos(bot, chat_id, message_ids=None,
+                                 delete_at=None):
     """সব আপলোড করা ভিডিও একসাথে পাঠাও।
 
     Telegram অ্যালবামে একবারে সর্বোচ্চ ১০টা ভিডিও যায়, তাই
     বেশি থাকলে পরপর কয়েকটা অ্যালবামে সবগুলোই পাঠানো হয় —
     একটা একটা করে বাছতে হয় না, সব একসাথেই দেখা যায়।
+    পাঠানো প্রতিটা মেসেজ সাথে সাথেই pending_deletes-এ লেখা
+    হয় (delete_at সময়ে মুছবে) — মাঝপথে বট restart হলেও
+    কপিগুলো আটকে থাকবে না। message_ids তালিকাটা বাইরে থেকে
+    দিলে তাতেই যোগ হয়, যাতে সেশন বাতিল হলেও পাঠানো কপি
+    সাথে সাথে মোছা যায়।
     Returns (message_ids, sent_count, failed_count)।
     """
     rows = get_all_videos()
+    if message_ids is None:
+        message_ids = []
     if not rows:
-        return [], 0, 0
+        return message_ids, 0, 0
+    if delete_at is None:
+        delete_at = time.time() + VIDEO_AUTO_REMOVE_SECONDS
 
-    message_ids = []
     sent = 0
     failed = 0
     header = await bot.send_message(
@@ -1436,6 +1611,7 @@ async def _send_all_watch_videos(bot, chat_id):
         ),
     )
     message_ids.append(header.message_id)
+    record_pending_deletes(chat_id, [header.message_id], delete_at)
 
     for start in range(0, len(rows), 10):
         chunk = rows[start:start + 10]
@@ -1452,7 +1628,9 @@ async def _send_all_watch_videos(bot, chat_id):
                 messages = await bot.send_media_group(
                     chat_id=chat_id, media=media
                 )
-                message_ids.extend(m.message_id for m in messages)
+                album_ids = [m.message_id for m in messages]
+                message_ids.extend(album_ids)
+                record_pending_deletes(chat_id, album_ids, delete_at)
                 increment_views_many([row[0] for row in chunk])
                 sent += len(chunk)
                 continue
@@ -1471,6 +1649,9 @@ async def _send_all_watch_videos(bot, chat_id):
                     supports_streaming=True,
                 )
                 message_ids.append(message.message_id)
+                record_pending_deletes(
+                    chat_id, [message.message_id], delete_at
+                )
                 increment_views(video_id)
                 sent += 1
             except Exception as exc:
@@ -1483,8 +1664,14 @@ async def _run_video_watch_session(
     bot, chat_id, prompt_message_id, token, delay_seconds=0
 ):
     message_ids = []
+    # কপিগুলো কখন মুছবে — হিসাবটা ডেটাবেসে লেখা থাকে বলে এই
+    # সেশন/বট restart হয়ে গেলেও sweeper ঠিক সময়ে মুছে দেবে।
+    delete_at = (
+        time.time() + delay_seconds + VIDEO_AUTO_REMOVE_SECONDS
+    )
     if prompt_message_id:
         message_ids.append(prompt_message_id)
+        record_pending_deletes(chat_id, [prompt_message_id], delete_at)
     try:
         total, _views = get_video_stats()
         if total == 0:
@@ -1492,30 +1679,41 @@ async def _run_video_watch_session(
                 chat_id=chat_id, text=EMPTY_VIDEOS_TEXT
             )
             message_ids.append(message.message_id)
+            record_pending_deletes(
+                chat_id, [message.message_id],
+                time.time() + VIDEO_AUTO_REMOVE_SECONDS,
+            )
             await asyncio.sleep(VIDEO_AUTO_REMOVE_SECONDS)
             return
 
         if delay_seconds > 0:
             await asyncio.sleep(delay_seconds)
-        video_message_ids, sent, failed = await _send_all_watch_videos(
-            bot, chat_id
+        _ids, sent, failed = await _send_all_watch_videos(
+            bot, chat_id, message_ids=message_ids, delete_at=delete_at
         )
-        message_ids.extend(video_message_ids)
         if sent == 0:
             message = await bot.send_message(
                 chat_id=chat_id,
                 text="❌ ভিডিওগুলো পাঠানো যায়নি — একটু পরে আবার চেষ্টা করো।",
             )
             message_ids.append(message.message_id)
+            record_pending_deletes(
+                chat_id, [message.message_id], delete_at
+            )
         elif failed:
             message = await bot.send_message(
                 chat_id=chat_id,
                 text=f"⚠️ {failed}টা ভিডিও পাঠানো যায়নি, বাকিগুলো এসেছে।",
             )
             message_ids.append(message.message_id)
+            record_pending_deletes(
+                chat_id, [message.message_id], delete_at
+            )
 
         # নির্দিষ্ট সময় পর শুধু চ্যাটের কপিগুলো মুছে যাবে।
         # ডেটাবেসে থাকা আপলোড করা ভিডিও একটাও মোছা হবে না।
+        # এই ঘুমটা ভেঙে গেলেও (restart) pending_deletes-এর
+        # হিসাব থেকে sweeper মুছে দেবে।
         if VIDEO_AUTO_REMOVE_SECONDS > 0:
             await asyncio.sleep(VIDEO_AUTO_REMOVE_SECONDS)
     except asyncio.CancelledError:
@@ -1529,6 +1727,10 @@ async def _run_video_watch_session(
                 text="❌ কিছু একটা সমস্যা হয়েছে — আবার ▶️ প্লে করুন চাপ দাও।",
             )
             message_ids.append(message.message_id)
+            record_pending_deletes(
+                chat_id, [message.message_id],
+                time.time() + min(10, VIDEO_AUTO_REMOVE_SECONDS),
+            )
         except Exception:
             pass
         await asyncio.sleep(min(10, VIDEO_AUTO_REMOVE_SECONDS))
@@ -1583,6 +1785,7 @@ async def show_video_ad_gate(bot, chat_id, prompt_message_id=None):
     """
     total, _views = get_video_stats()
     if total == 0:
+        empty_message_id = prompt_message_id
         try:
             if prompt_message_id:
                 await bot.edit_message_text(
@@ -1591,9 +1794,20 @@ async def show_video_ad_gate(bot, chat_id, prompt_message_id=None):
                     text=EMPTY_VIDEOS_TEXT,
                 )
             else:
-                await bot.send_message(chat_id=chat_id, text=EMPTY_VIDEOS_TEXT)
+                message = await bot.send_message(
+                    chat_id=chat_id, text=EMPTY_VIDEOS_TEXT
+                )
+                empty_message_id = message.message_id
         except Exception:
-            await bot.send_message(chat_id=chat_id, text=EMPTY_VIDEOS_TEXT)
+            message = await bot.send_message(
+                chat_id=chat_id, text=EMPTY_VIDEOS_TEXT
+            )
+            empty_message_id = message.message_id
+        if empty_message_id:
+            record_pending_deletes(
+                chat_id, [empty_message_id],
+                time.time() + VIDEO_AUTO_REMOVE_SECONDS,
+            )
         return
     ad_link = next_ad_link()
     if not ad_link:
@@ -2485,7 +2699,13 @@ def main():
     # আগের মতোই একবারে একটা হয় (_download_lock), ডেটাবেসের
     # কাজ লক দিয়ে সুরক্ষিত।
     application = (
-        ApplicationBuilder().token(BOT_TOKEN).concurrent_updates(True).build()
+        ApplicationBuilder()
+        .token(BOT_TOKEN)
+        .concurrent_updates(True)
+        # চালু হলেই pending_deletes sweeper: restart-এর আগে রয়ে
+        # যাওয়া মেয়াদ-পেরোনো চ্যাট কপি সাথে সাথে মুছে যায়।
+        .post_init(_post_init)
+        .build()
     )
     application.add_handler(CommandHandler("start", start))
     application.add_handler(CommandHandler("stats", cmd_stats))
