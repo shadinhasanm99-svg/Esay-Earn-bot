@@ -4,7 +4,16 @@
 YouTube, TikTok, Facebook বা Instagram ভিডিওর লিংক পাঠালে
 বট ভিডিওটা ডাউনলোড করে তোমাকে পাঠিয়ে দেবে।
 
-এই বটে আর কোনো অপশন নেই — শুধু ভিডিও ডাউনলোড।
+এর সাথে "🎬 ভিডিও দেখুন" অপশনও আছে (২০২৬-১২-১১ যোগ করা):
+অ্যাডমিন বটে ভিডিও আপলোড দিলে সবাই লিস্ট থেকে দেখতে পারে।
+ভিডিও চালু করার আগে অ্যাডের মেসেজ দেখায় — "🔗 অ্যাড দেখুন"
+বাটনে অ্যাডমিনের ডাইরেক্ট লিংক, আর "▶️ ভিডিও চালু করুন"
+বাটনে চাপ দিলেই ভিডিও খুলে যায় (অ্যাডে ক্লিক করা হোক বা
+না হোক — জোর করে ক্লিক করানো হয় না)। অ্যাড লিংক সেট করা
+না থাকলে ভিডিও সরাসরি খুলে যায়।
+সবকিছু বটের ভেতর থেকেই বদলানো যায় — ⚙️ অ্যাডমিন প্যানেল
+থেকে অ্যাড লিংক সেট/বদল, ভিডিওর নাম বদল, ডিলিট, ভিউ দেখা,
+ব্যাকআপ — কোড আবার আপলোড করতে হয় না।
 
 নিয়ম:
   * একবারে ১টা ভিডিও ডাউনলোড হয়।
@@ -111,12 +120,15 @@ except ImportError:  # Turso না থাকলে আগের মতো SQLit
 
 from flask import Flask
 from telegram import (
+    InlineKeyboardButton,
+    InlineKeyboardMarkup,
     KeyboardButton,
     ReplyKeyboardMarkup,
     Update,
 )
 from telegram.ext import (
     ApplicationBuilder,
+    CallbackQueryHandler,
     CommandHandler,
     ContextTypes,
     MessageHandler,
@@ -149,10 +161,25 @@ VIDEO_URL_RE = re.compile(
 _download_lock = asyncio.Lock()
 _total_downloads = 0
 
-MAIN_MENU = ReplyKeyboardMarkup(
-    [[KeyboardButton("📥 ভিডিও ডাউনলোড")]],
-    resize_keyboard=True,
-)
+PAGE_SIZE = 10  # ভিডিও লিস্টের এক পেজে কয়টা ভিডিও দেখাবে
+
+# শাদিনের অ্যাড ডাইরেক্ট লিংক — deploy-এর পর যাতে অ্যাড
+# সাথে সাথে চলে, প্রথমবার চালু হলে একবারই তালিকায় যোগ হয়।
+# প্যানেল থেকে মুছে ফেললে আর ফিরে আসবে না (settings-এ পতাকা থাকে)।
+SEED_AD_LINKS = [
+    "https://auctionr.org/4/3d96a43dc60e1e7155b24ee4940e6415",
+    "https://auctionr.org/4/5e3540d66d2fb1c78af97899906f0e6d",
+]
+
+
+def main_menu(user_id):
+    rows = [
+        [KeyboardButton("📥 ভিডিও ডাউনলোড")],
+        [KeyboardButton("🎬 ভিডিও দেখুন")],
+    ]
+    if is_admin(user_id):
+        rows.append([KeyboardButton("⚙️ অ্যাডমিন প্যানেল")])
+    return ReplyKeyboardMarkup(rows, resize_keyboard=True)
 
 
 # ---------------- ইউজার তালিকা (অ্যাডমিন কমান্ডের জন্য) ----------------
@@ -210,7 +237,81 @@ def init_db():
             "user_id INTEGER PRIMARY KEY, "
             "username TEXT, first_name TEXT, joined_at TEXT)"
         )
+        # ভিডিও দেখার ফিচার: আপলোড করা ভিডিও আর সেটিংস (অ্যাড লিংক)
+        # একই ডেটাবেসে থাকে — Turso থাকলে সেখানে, না হলে ফাইলে।
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS videos ("
+            "id INTEGER PRIMARY KEY AUTOINCREMENT, "
+            "file_id TEXT NOT NULL, title TEXT, "
+            "views INTEGER NOT NULL DEFAULT 0, added_at TEXT, "
+            "file_unique_id TEXT)"
+        )
+        # পুরনো টেবিলে file_unique_id কলাম না থাকলে যোগ করো
+        # (একই ভিডিও আবার শেয়ার দিলে ডুপ্লিকেট আটকানোর জন্য)।
+        try:
+            conn.execute(
+                "ALTER TABLE videos ADD COLUMN file_unique_id TEXT"
+            )
+            conn.commit()
+        except Exception:
+            pass  # কলাম আগেই আছে — ঠিক আছে
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS settings ("
+            "key TEXT PRIMARY KEY, value TEXT)"
+        )
+        # অনেকগুলো অ্যাড লিংক রাখা যায় — অ্যাড গেটে ঘুরিয়ে
+        # ঘুরিয়ে (rotation) একটা করে দেখানো হয়।
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS ad_links ("
+            "id INTEGER PRIMARY KEY AUTOINCREMENT, "
+            "url TEXT NOT NULL, added_at TEXT)"
+        )
         conn.commit()
+        # আগের একটা-লিংক সেটিং থাকলে সেটা তালিকায় তুলে নাও।
+        try:
+            row = conn.execute(
+                "SELECT value FROM settings WHERE key = 'ad_link'"
+            ).fetchone()
+            old_link = (row[0] or "").strip() if row else ""
+            if old_link:
+                count = conn.execute(
+                    "SELECT COUNT(*) FROM ad_links"
+                ).fetchone()[0]
+                if count == 0:
+                    conn.execute(
+                        "INSERT INTO ad_links (url, added_at) VALUES (?, ?)",
+                        (old_link, datetime.now().isoformat(timespec="seconds")),
+                    )
+                conn.execute("DELETE FROM settings WHERE key = 'ad_link'")
+                conn.commit()
+        except Exception as exc:
+            logger.warning("ad_link migration failed: %s", exc)
+        # প্রথম অ্যাড লিংক একবারই বসাও — মুছে ফেললে আর আসবে না।
+        try:
+            row = conn.execute(
+                "SELECT value FROM settings WHERE key = 'ad_seeded'"
+            ).fetchone()
+            if not row:
+                for seed_link in SEED_AD_LINKS:
+                    exists = conn.execute(
+                        "SELECT COUNT(*) FROM ad_links WHERE url = ?",
+                        (seed_link,),
+                    ).fetchone()[0]
+                    if not exists:
+                        conn.execute(
+                            "INSERT INTO ad_links (url, added_at) VALUES (?, ?)",
+                            (
+                                seed_link,
+                                datetime.now().isoformat(timespec="seconds"),
+                            ),
+                        )
+                conn.execute(
+                    "INSERT INTO settings (key, value) VALUES ('ad_seeded', '1') "
+                    "ON CONFLICT(key) DO UPDATE SET value = '1'"
+                )
+                conn.commit()
+        except Exception as exc:
+            logger.warning("ad link seeding failed: %s", exc)
     finally:
         conn.close()
 
@@ -269,6 +370,274 @@ def get_recent_users(limit=20):
         conn.close()
 
 
+# ---------------- ভিডিও ও সেটিংস (ভিডিও দেখার ফিচার) ----------------
+
+def add_video(file_id, title, file_unique_id=""):
+    """ভিডিও জমা রাখো। টাইটেল না থাকলে "ভিডিও #নম্বর" হবে।
+
+    Returns (video_id, title)।
+    """
+    conn = db_connect()
+    try:
+        cur = conn.execute(
+            "INSERT INTO videos "
+            "(file_id, title, views, added_at, file_unique_id) "
+            "VALUES (?, ?, 0, ?, ?)",
+            (
+                file_id,
+                title or "",
+                datetime.now().isoformat(timespec="seconds"),
+                file_unique_id or "",
+            ),
+        )
+        conn.commit()
+        video_id = getattr(cur, "lastrowid", None)
+        if not video_id:
+            row = conn.execute(
+                "SELECT id FROM videos ORDER BY id DESC LIMIT 1"
+            ).fetchone()
+            video_id = row[0] if row else 0
+        if not title:
+            title = f"ভিডিও #{video_id}"
+            conn.execute(
+                "UPDATE videos SET title = ? WHERE id = ?", (title, video_id)
+            )
+            conn.commit()
+        return video_id, title
+    finally:
+        conn.close()
+
+
+def find_video_by_unique_id(file_unique_id):
+    """একই ভিডিও আগেই জমা আছে কি না দেখো। থাকলে (id, title)।"""
+    if not file_unique_id:
+        return None
+    conn = db_connect()
+    try:
+        return conn.execute(
+            "SELECT id, title FROM videos WHERE file_unique_id = ?",
+            (file_unique_id,),
+        ).fetchone()
+    finally:
+        conn.close()
+
+
+_CAPTION_JUNK_RE = re.compile(
+    r"https?://\S+"          # যেকোনো লিংক
+    r"|www\.\S+"
+    r"|t\.me/\S+"            # Telegram লিংক
+    r"|@[\w_]{3,}",          # @channel / @username মেনশন
+    re.IGNORECASE,
+)
+_FORWARDED_LINE_RE = re.compile(
+    r"forwarded\s+from|ফরওয়ার্ড|শেয়ার\s*কর|source\s*:|সোর্স\s*:|"
+    r"join\s+(us|now|our)|subscribe|follow\s+(us|me)|"
+    r"আমাদের\s+(গ্রুপ|চ্যানেল)|গ্রুপে\s+জয়েন|চ্যানেলে\s+জয়েন",
+    re.IGNORECASE,
+)
+
+
+def caption_title(caption):
+    """শেয়ার করা ভিডিওর ক্যাপশন থেকে পরিষ্কার নাম বানাও।
+
+    অন্য গ্রুপ/চ্যানেলের কোনো ইনফো ইউজারদের দেখানো যাবে না —
+    তাই লিংক, @মেনশন, t.me লিংক আর "forwarded from" ধরনের
+    লাইন বাদ দিয়ে প্রথম পরিষ্কার লাইনটাই নাম হয়। পরিষ্কার
+    করার পর কিছু না থাকলে খালি ফেরত যায় ("ভিডিও #নম্বর" হবে)।
+    """
+    text = (caption or "").strip()
+    if not text or text.startswith("/"):
+        return ""
+    for line in text.splitlines():
+        if _FORWARDED_LINE_RE.search(line):
+            continue
+        cleaned = _CAPTION_JUNK_RE.sub(" ", line)
+        cleaned = re.sub(r"\s+", " ", cleaned).strip(" -|•·:–—")
+        if cleaned:
+            return cleaned[:200]
+    return ""
+
+
+def get_video(video_id):
+    conn = db_connect()
+    try:
+        return conn.execute(
+            "SELECT id, file_id, title, views FROM videos WHERE id = ?",
+            (video_id,),
+        ).fetchone()
+    finally:
+        conn.close()
+
+
+def get_videos_page(page):
+    """এক পেজের ভিডিও (নতুনগুলো আগে)। Returns (rows, total)।"""
+    conn = db_connect()
+    try:
+        total = conn.execute("SELECT COUNT(*) FROM videos").fetchone()[0]
+        rows = conn.execute(
+            "SELECT id, title, views FROM videos "
+            "ORDER BY id DESC LIMIT ? OFFSET ?",
+            (PAGE_SIZE, page * PAGE_SIZE),
+        ).fetchall()
+        return rows, total
+    finally:
+        conn.close()
+
+
+def get_all_videos():
+    conn = db_connect()
+    try:
+        return conn.execute(
+            "SELECT id, file_id, title, views, added_at, "
+            "COALESCE(file_unique_id, '') FROM videos "
+            "ORDER BY id DESC"
+        ).fetchall()
+    finally:
+        conn.close()
+
+
+def update_video_title(video_id, title):
+    conn = db_connect()
+    try:
+        conn.execute(
+            "UPDATE videos SET title = ? WHERE id = ?", (title, video_id)
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def delete_video(video_id):
+    conn = db_connect()
+    try:
+        conn.execute("DELETE FROM videos WHERE id = ?", (video_id,))
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def increment_views(video_id):
+    conn = db_connect()
+    try:
+        conn.execute(
+            "UPDATE videos SET views = views + 1 WHERE id = ?", (video_id,)
+        )
+        conn.commit()
+    except Exception as exc:
+        logger.warning("increment_views failed: %s", exc)
+    finally:
+        conn.close()
+
+
+def get_video_stats():
+    conn = db_connect()
+    try:
+        row = conn.execute(
+            "SELECT COUNT(*), COALESCE(SUM(views), 0) FROM videos"
+        ).fetchone()
+        return (row[0], row[1]) if row else (0, 0)
+    finally:
+        conn.close()
+
+
+def get_setting(key, default=""):
+    conn = db_connect()
+    try:
+        row = conn.execute(
+            "SELECT value FROM settings WHERE key = ?", (key,)
+        ).fetchone()
+        return row[0] if row and row[0] else default
+    finally:
+        conn.close()
+
+
+def set_setting(key, value):
+    conn = db_connect()
+    try:
+        conn.execute(
+            "INSERT INTO settings (key, value) VALUES (?, ?) "
+            "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            (key, value),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def add_ad_link(url):
+    """নতুন অ্যাড লিংক তালিকায় যোগ করো। Returns (id, মোট লিংক)।"""
+    conn = db_connect()
+    try:
+        cur = conn.execute(
+            "INSERT INTO ad_links (url, added_at) VALUES (?, ?)",
+            (url, datetime.now().isoformat(timespec="seconds")),
+        )
+        conn.commit()
+        link_id = getattr(cur, "lastrowid", None)
+        if not link_id:
+            row = conn.execute(
+                "SELECT id FROM ad_links ORDER BY id DESC LIMIT 1"
+            ).fetchone()
+            link_id = row[0] if row else 0
+        total = conn.execute("SELECT COUNT(*) FROM ad_links").fetchone()[0]
+        return link_id, total
+    finally:
+        conn.close()
+
+
+def get_ad_links():
+    conn = db_connect()
+    try:
+        return conn.execute(
+            "SELECT id, url FROM ad_links ORDER BY id"
+        ).fetchall()
+    finally:
+        conn.close()
+
+
+def delete_ad_link(link_id):
+    conn = db_connect()
+    try:
+        conn.execute("DELETE FROM ad_links WHERE id = ?", (link_id,))
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def clear_ad_links():
+    conn = db_connect()
+    try:
+        conn.execute("DELETE FROM ad_links")
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def next_ad_link():
+    """ঘুরিয়ে ঘুরিয়ে (rotation) পরের অ্যাড লিংকটা দাও।
+
+    প্রতিবার অ্যাড গেট দেখানোর সময় তালিকার পরের লিংকটা আসে,
+    যাতে সব লিংক সমানভাবে দেখানো হয়। তালিকা খালি থাকলে ""।
+    """
+    links = get_ad_links()
+    if not links:
+        return ""
+    try:
+        counter = int(get_setting("ad_rotation", "0") or 0)
+    except ValueError:
+        counter = 0
+    url = links[counter % len(links)][1]
+    set_setting("ad_rotation", str(counter + 1))
+    return url
+
+
+def short_title(title, limit=60):
+    title = (title or "ভিডিও").strip() or "ভিডিও"
+    if len(title) > limit:
+        title = title[: limit - 1].rstrip() + "…"
+    return title
+
+
 def admin_id_int():
     try:
         return int(ADMIN_ID)
@@ -298,7 +667,10 @@ def welcome_text():
         "• https://www.instagram.com/reel/...\n\n"
         "৫০ MB পর্যন্ত ভিডিও সরাসরি পাঠিয়ে দেব।\n"
         "৫০–১০০ MB হলে ডাউনলোড লিংক দেব (লিংকটা ১ ঘণ্টা থাকে)।\n"
-        "একবারে ১টা ভিডিও ডাউনলোড হয়।"
+        "একবারে ১টা ভিডিও ডাউনলোড হয়।\n\n"
+        "🎬 ভিডিও দেখুন\n\n"
+        "নিচের \"🎬 ভিডিও দেখুন\" বাটনে চাপ দিলে বটে থাকা সব\n"
+        "ভিডিওর লিস্ট আসবে — পছন্দেরটা চাপ দিলেই দেখতে পারবে।"
     )
 
 
@@ -515,37 +887,798 @@ def start_health_server():
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     track_user(update.effective_user)
     context.user_data.clear()
-    await update.message.reply_text(welcome_text(), reply_markup=MAIN_MENU)
+    await update.message.reply_text(welcome_text(), reply_markup=main_menu(update.effective_user.id))
 
 
 async def menu_video(update: Update, context: ContextTypes.DEFAULT_TYPE):
     context.user_data.clear()
-    await update.message.reply_text(welcome_text(), reply_markup=MAIN_MENU)
+    await update.message.reply_text(welcome_text(), reply_markup=main_menu(update.effective_user.id))
 
 
 async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    # গ্রুপে বট শুধু অ্যাডমিনের ভিডিও অটো-আপলোড করে — গ্রুপের
+    # লেখা মেসেজে কোনো জবাব দেয় না (প্রাইভেট চ্যাট আগের মতোই)।
+    if update.message is None or (
+        update.message.chat and update.message.chat.type != "private"
+    ):
+        return
     track_user(update.effective_user)
     text = (update.message.text or "").strip()
+    user_id = update.effective_user.id
+
+    # অ্যাডমিন প্যানেল থেকে কিছু লিখতে বলা হয়ে থাকলে (অ্যাড লিংক /
+    # ভিডিওর নতুন নাম / broadcast লেখা) সেটা আগে নাও। মেনু বাটন
+    # চাপলে বা "বাতিল" লিখলে অপেক্ষা বাতিল হয়ে যায়।
+    awaiting = context.user_data.get("awaiting")
+    menu_buttons = ("📥 ভিডিও ডাউনলোড", "🎬 ভিডিও দেখুন", "⚙️ অ্যাডমিন প্যানেল")
+    if awaiting and is_admin(user_id) and text not in menu_buttons:
+        context.user_data.pop("awaiting", None)
+        if text == "বাতিল":
+            await update.message.reply_text(
+                "↩️ বাতিল করা হয়েছে।", reply_markup=main_menu(user_id)
+            )
+            return
+        if awaiting == "ad_link":
+            if text.startswith("http://") or text.startswith("https://"):
+                _link_id, total = add_ad_link(text)
+                await update.message.reply_text(
+                    "✅ অ্যাড লিংক যোগ হয়েছে!\n\n"
+                    f"🔗 {text}\n\n"
+                    f"এখন মোট {total}টা অ্যাড লিংক আছে — ভিডিও চালু করার "
+                    "আগে ঘুরিয়ে ঘুরিয়ে একটা করে দেখাবে।\n"
+                    "আরো লিংক যোগ করতে ⚙️ অ্যাডমিন প্যানেল → "
+                    "🔗 অ্যাড লিংক ম্যানেজ → ➕ নতুন লিংক যোগ করুন।",
+                    reply_markup=main_menu(user_id),
+                )
+            else:
+                context.user_data["awaiting"] = "ad_link"
+                await update.message.reply_text(
+                    "❌ এটা ঠিক লিংক মনে হচ্ছে না — লিংকটা https:// দিয়ে "
+                    "শুরু হতে হবে। আবার পাঠাও, অথবা বাতিল লিখো।"
+                )
+            return
+        if awaiting.startswith("edit_title:"):
+            try:
+                video_id = int(awaiting.split(":", 1)[1])
+            except ValueError:
+                video_id = 0
+            if get_video(video_id) is None:
+                await update.message.reply_text(
+                    "❌ এই ভিডিওটা আর নেই।", reply_markup=main_menu(user_id)
+                )
+                return
+            new_title = text[:200]
+            update_video_title(video_id, new_title)
+            await update.message.reply_text(
+                f"✅ নাম বদল হয়েছে!\n\n🎬 #{video_id} — {new_title}",
+                reply_markup=main_menu(user_id),
+            )
+            return
+        if awaiting == "broadcast":
+            if not get_all_user_ids():
+                await update.message.reply_text(
+                    "❌ এখনো কোনো ইউজার নেই — কেউ বট ব্যবহার করেনি।",
+                    reply_markup=main_menu(user_id),
+                )
+                return
+            sent, failed = await do_broadcast(context.bot, text)
+            await update.message.reply_text(
+                f"📣 Broadcast শেষ।\n\n✅ পাঠানো হয়েছে: {sent} জনকে\n"
+                f"❌ যায়নি: {failed} জনকে",
+                reply_markup=main_menu(user_id),
+            )
+            return
+
+    if text in menu_buttons:
+        context.user_data.pop("awaiting", None)
     if text == "📥 ভিডিও ডাউনলোড":
         await menu_video(update, context)
+        return
+    if text == "🎬 ভিডিও দেখুন":
+        await show_video_list(update.message.reply_text, page=0)
+        return
+    if text == "⚙️ অ্যাডমিন প্যানেল":
+        if is_admin(user_id):
+            await show_admin_panel(update.message.reply_text)
+        else:
+            await update.message.reply_text(
+                "❌ শুধু অ্যাডমিন এই অপশন ব্যবহার করতে পারবে।",
+                reply_markup=main_menu(user_id),
+            )
         return
     url_match = VIDEO_URL_RE.search(text)
     if url_match:
         await download_and_send_video(update, context, url_match.group(0))
         return
     await update.message.reply_text(
-        "📥 শুধু ভিডিওর লিংক পাঠাও — YouTube, TikTok, Facebook বা Instagram।\n\n"
+        "📥 ভিডিও ডাউনলোড করতে লিংক পাঠাও — YouTube, TikTok, Facebook "
+        "বা Instagram।\n"
+        "🎬 আর বটের ভিডিও দেখতে নিচের \"ভিডিও দেখুন\" বাটনে চাপ দাও।\n\n"
         "যেমন: https://www.youtube.com/watch?v=...",
-        reply_markup=MAIN_MENU,
+        reply_markup=main_menu(user_id),
     )
 
 
 async def handle_photo(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if update.message is None or (
+        update.message.chat and update.message.chat.type != "private"
+    ):
+        return
     track_user(update.effective_user)
     await update.message.reply_text(
-        "📥 এই বট শুধু ভিডিও ডাউনলোড করে — ভিডিওর লিংক পাঠাও।",
-        reply_markup=MAIN_MENU,
+        "📥 ভিডিও ডাউনলোড করতে লিংক পাঠাও, আর 🎬 ভিডিও দেখতে "
+        "\"ভিডিও দেখুন\" বাটনে চাপ দাও।",
+        reply_markup=main_menu(update.effective_user.id),
     )
+
+
+# ---------------- ভিডিও দেখুন: লিস্ট, অ্যাড গেট, আপলোড ----------------
+
+def video_list_markup(page):
+    """ভিডিও লিস্টের বাটন বানাও। Returns (markup, total) বা (None, 0)।"""
+    rows, total = get_videos_page(page)
+    if total == 0:
+        return None, 0
+    buttons = [
+        [
+            InlineKeyboardButton(
+                f"🎬 {short_title(title)}",
+                callback_data=f"watch:{video_id}",
+            )
+        ]
+        for video_id, title, _views in rows
+    ]
+    total_pages = (total + PAGE_SIZE - 1) // PAGE_SIZE
+    nav = []
+    if page > 0:
+        nav.append(InlineKeyboardButton("⬅️ আগের", callback_data=f"list:{page - 1}"))
+    if page < total_pages - 1:
+        nav.append(InlineKeyboardButton("পরের ➡️", callback_data=f"list:{page + 1}"))
+    if nav:
+        buttons.append(nav)
+    return InlineKeyboardMarkup(buttons), total
+
+
+def video_list_text(page, total):
+    total_pages = (total + PAGE_SIZE - 1) // PAGE_SIZE
+    return (
+        f"🎬 ভিডিওর লিস্ট (মোট {total}টা)\n"
+        f"পেজ {page + 1}/{total_pages} — পছন্দের ভিডিওতে চাপ দাও:"
+    )
+
+
+EMPTY_VIDEOS_TEXT = (
+    "😔 এখনো কোনো ভিডিও দেওয়া হয়নি।\n"
+    "নতুন ভিডিও এলে এখানেই দেখতে পাবে, একটু পরে আবার এসো।"
+)
+
+
+async def show_video_list(send_func, page=0):
+    markup, total = video_list_markup(page)
+    if markup is None:
+        await send_func(EMPTY_VIDEOS_TEXT)
+        return
+    await send_func(video_list_text(page, total), reply_markup=markup)
+
+
+async def send_watch_video(bot, chat_id, video_id):
+    """জমা থাকা ভিডিওটা পাঠাও আর ভিউ বাড়াও। সফল হলে True।"""
+    row = get_video(video_id)
+    if row is None:
+        return False
+    _id, file_id, title, _views = row
+    await bot.send_video(
+        chat_id=chat_id,
+        video=file_id,
+        caption=f"🎬 {title}",
+        supports_streaming=True,
+    )
+    increment_views(video_id)
+    return True
+
+
+async def handle_video_upload(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """অ্যাডমিন ভিডিও পাঠালে/শেয়ার (forward) দিলে অটো জমা রাখো।
+
+    - প্রাইভেট চ্যাটে অ্যাডমিন সরাসরি ভিডিও পাঠালে আগের মতোই জমা হয়।
+    - অন্য গ্রুপ/চ্যানেল থেকে অ্যাডমিন ভিডিও ফরওয়ার্ড করে বটে
+      পাঠালেও অটোমেটিক আপলোড হয়ে যায়।
+    - বট কোনো গ্রুপে থাকলে, ওই গ্রুপে অ্যাডমিন ভিডিও দিলে/
+      ফরওয়ার্ড করলেও অটো জমা হয় (BotFather-এ privacy mode
+      বন্ধ থাকতে হবে, না হলে বট গ্রুপের মেসেজ দেখতে পায় না)।
+    - একই ভিডিও আবার দিলে ডুপ্লিকেট হয় না — আগের নম্বর জানিয়ে দেয়।
+    - অন্য কেউ প্রাইভেটে ভিডিও পাঠালে জানিয়ে দেওয়া হয়,
+      গ্রুপে পাঠালে চুপচাপ উপেক্ষা করা হয়।
+    """
+    message = update.message
+    if message is None or update.effective_user is None:
+        return
+    chat_type = message.chat.type if message.chat else "private"
+    in_group = chat_type in ("group", "supergroup")
+    user_id = update.effective_user.id
+    if not in_group:
+        track_user(update.effective_user)
+    if not is_admin(user_id):
+        if in_group:
+            return  # গ্রুপে অন্যের ভিডিও — চুপ থাকো, জমাও কোরো না
+        await message.reply_text(
+            "🙏 দুঃখিত, শুধু অ্যাডমিনই এই বটে ভিডিও আপলোড করতে পারে।\n"
+            "তুমি \"🎬 ভিডিও দেখুন\" থেকে ভিডিও দেখতে পারো, আর ভিডিওর "
+            "লিংক পাঠালে ডাউনলোড করে দেব।",
+            reply_markup=main_menu(user_id),
+        )
+        return
+    if message.video is not None:
+        file_id = message.video.file_id
+        file_unique_id = message.video.file_unique_id
+    elif message.document is not None:
+        file_id = message.document.file_id
+        file_unique_id = message.document.file_unique_id
+    else:
+        return
+    forwarded = (
+        getattr(message, "forward_origin", None) is not None
+        or getattr(message, "forward_date", None) is not None
+    )
+    existing = find_video_by_unique_id(file_unique_id)
+    if existing is not None:
+        old_id, old_title = existing
+        if in_group:
+            await message.reply_text(
+                f"ℹ️ এই ভিডিওটা আগেই লিস্টে আছে: #{old_id} — {old_title}"
+            )
+        else:
+            await message.reply_text(
+                "ℹ️ এই ভিডিওটা আগেই লিস্টে আছে, আবার যোগ করা হয়নি।\n\n"
+                f"🔢 নম্বর: #{old_id}\n"
+                f"🎬 নাম: {old_title}",
+                reply_markup=main_menu(user_id),
+            )
+        return
+    if forwarded or in_group:
+        # শেয়ার করা ভিডিও: সোর্স গ্রুপের ইনফো বাদ দিয়ে পরিষ্কার নাম।
+        title = caption_title(message.caption)
+    else:
+        # নিজে সরাসরি আপলোড: আগের মতোই ক্যাপশনটাই নাম।
+        title = (message.caption or "").strip()
+        if title.startswith("/"):
+            title = ""
+        title = title[:200]
+    video_id, title = add_video(file_id, title, file_unique_id)
+    if in_group:
+        await message.reply_text(
+            f"✅ ভিডিও অটো আপলোড হয়ে গেছে: #{video_id} — {title}"
+        )
+    elif forwarded:
+        await message.reply_text(
+            f"✅ অটো আপলোড হয়ে গেছে!\n\n"
+            f"🔢 নম্বর: #{video_id}\n"
+            f"🎬 নাম: {title}\n\n"
+            "এখন সবাই \"🎬 ভিডিও দেখুন\" থেকে এটা দেখতে পারবে।\n"
+            "নাম বদলাতে বা ডিলিট করতে ⚙️ অ্যাডমিন প্যানেল → 🎬 ভিডিও ম্যানেজ।",
+            reply_markup=main_menu(user_id),
+        )
+    else:
+        await message.reply_text(
+            f"✅ ভিডিও জমা হয়েছে!\n\n"
+            f"🔢 নম্বর: #{video_id}\n"
+            f"🎬 নাম: {title}\n\n"
+            "এখন সবাই \"🎬 ভিডিও দেখুন\" থেকে এটা দেখতে পারবে।\n"
+            "নাম বদলাতে বা ডিলিট করতে ⚙️ অ্যাডমিন প্যানেল → 🎬 ভিডিও ম্যানেজ।",
+            reply_markup=main_menu(user_id),
+        )
+
+
+# ---------------- অ্যাডমিন প্যানেল ----------------
+
+def stats_text():
+    total_videos, total_views = get_video_stats()
+    return (
+        f"📊 {BOT_NAME} — Stats\n\n"
+        f"👥 মোট ইউজার: {get_user_count()}\n"
+        f"🎬 মোট ভিডিও: {total_videos}\n"
+        f"👁 মোট ভিউ: {total_views}\n"
+        f"📥 মোট ভিডিও ডাউনলোড হয়েছে: {_total_downloads}\n"
+        f"💾 সংরক্ষণ: {db_storage_label()}"
+    )
+
+
+def users_text():
+    total = get_user_count()
+    if total == 0:
+        return "❌ এখনো কোনো ইউজার নেই — কেউ বট ব্যবহার করেনি।"
+    lines = [f"👥 মোট ইউজার: {total}\n", "সাম্প্রতিক ইউজার:"]
+    for user_id, username, first_name in get_recent_users(20):
+        name = f"@{username}" if username else (first_name or "")
+        lines.append(f"<code>{user_id}</code> {esc(name)}")
+    return "\n".join(lines)
+
+
+def admin_videos_text_markup(page=0):
+    rows, total = get_videos_page(page)
+    if total == 0:
+        return (
+            "🎬 এখনো কোনো ভিডিও আপলোড করা হয়নি।\n"
+            "বটে ভিডিও পাঠালেই জমা হয়ে যাবে (ক্যাপশনে নাম লিখো)।",
+            None,
+        )
+    total_pages = (total + PAGE_SIZE - 1) // PAGE_SIZE
+    lines = [f"🎬 ভিডিও ম্যানেজ (মোট {total}টা, পেজ {page + 1}/{total_pages}):\n"]
+    buttons = []
+    for video_id, title, views in rows:
+        lines.append(f"#{video_id} — {short_title(title, 80)} (👁 {views} ভিউ)")
+        buttons.append(
+            [
+                InlineKeyboardButton(
+                    f"✏️ নাম বদল #{video_id}",
+                    callback_data=f"edittitle:{video_id}",
+                ),
+                InlineKeyboardButton(
+                    f"🗑 ডিলিট #{video_id}",
+                    callback_data=f"del:{video_id}",
+                ),
+            ]
+        )
+    nav = []
+    if page > 0:
+        nav.append(
+            InlineKeyboardButton("⬅️ আগের", callback_data=f"admin:videos:{page - 1}")
+        )
+    if page < total_pages - 1:
+        nav.append(
+            InlineKeyboardButton("পরের ➡️", callback_data=f"admin:videos:{page + 1}")
+        )
+    if nav:
+        buttons.append(nav)
+    return "\n".join(lines), InlineKeyboardMarkup(buttons)
+
+
+def ad_links_text_markup():
+    links = get_ad_links()
+    buttons = [
+        [
+            InlineKeyboardButton(
+                "➕ নতুন লিংক যোগ করুন", callback_data="admin:addad"
+            )
+        ]
+    ]
+    if not links:
+        return (
+            "🔗 অ্যাড লিংক ম্যানেজ\n\n"
+            "এখনো কোনো অ্যাড লিংক যোগ করা হয়নি।\n"
+            "লিংক না থাকলে ভিডিও সরাসরি খুলে যায়, অ্যাড দেখায় না।\n\n"
+            "যত খুশি লিংক যোগ করা যাবে — ভিডিও চালু করার আগে "
+            "ঘুরিয়ে ঘুরিয়ে একটা করে দেখাবে।",
+            InlineKeyboardMarkup(buttons),
+        )
+    lines = [
+        f"🔗 অ্যাড লিংক ম্যানেজ (মোট {len(links)}টা)\n",
+        "ভিডিও চালু করার আগে ঘুরিয়ে ঘুরিয়ে একটা করে দেখায়:\n",
+    ]
+    for number, (link_id, url) in enumerate(links, start=1):
+        lines.append(f"{number}. {url}")
+        buttons.append(
+            [
+                InlineKeyboardButton(
+                    f"🗑 ডিলিট {number} নম্বর লিংক",
+                    callback_data=f"delad:{link_id}",
+                )
+            ]
+        )
+    return "\n".join(lines), InlineKeyboardMarkup(buttons)
+
+
+def admin_panel_markup():
+    return InlineKeyboardMarkup(
+        [
+            [InlineKeyboardButton("🔗 অ্যাড লিংক ম্যানেজ", callback_data="admin:adlinks")],
+            [InlineKeyboardButton("🎬 ভিডিও ম্যানেজ", callback_data="admin:videos:0")],
+            [InlineKeyboardButton("📊 Stats", callback_data="admin:stats")],
+            [InlineKeyboardButton("👥 Users", callback_data="admin:users")],
+            [InlineKeyboardButton("📢 Broadcast", callback_data="admin:broadcast")],
+            [InlineKeyboardButton("💾 Backup (ভিডিও + অ্যাড লিংক)", callback_data="admin:backup")],
+            [InlineKeyboardButton("❓ কমান্ডের তালিকা", callback_data="admin:help")],
+        ]
+    )
+
+
+async def show_admin_panel(send_func):
+    await send_func(
+        "⚙️ অ্যাডমিন প্যানেল\n\n"
+        "🎬 ভিডিও দিতে বটে ভিডিও পাঠাও, ক্যাপশনে নাম লিখো।\n"
+        "সবকিছু এখান থেকেই বদলানো যাবে — কোড আবার আপলোড লাগবে না।",
+        reply_markup=admin_panel_markup(),
+    )
+
+
+def admin_help_text():
+    return (
+        "⚙️ অ্যাডমিন কমান্ড:\n\n"
+        "🎬 ভিডিও আপলোড: বটে ভিডিও পাঠাও, ক্যাপশনে নাম লিখো।\n"
+        "↪️ অন্য গ্রুপ/চ্যানেল থেকে ভিডিও ফরওয়ার্ড করে বটে পাঠালেও "
+        "অটো আপলোড হয়ে যাবে। বট কোনো গ্রুপে থাকলে সেখানে তুমি "
+        "ভিডিও দিলেও অটো জমা হবে। একই ভিডিও আবার দিলে "
+        "ডুপ্লিকেট হবে না।\n"
+        "⚙️ /admin — অ্যাডমিন প্যানেল\n"
+        "🔗 /setad <লিংক> — নতুন অ্যাড লিংক তালিকায় যোগ করো\n"
+        "🔗 /setad off — সব অ্যাড লিংক মুছে অ্যাড বন্ধ করো\n"
+        "🎬 /videos — ভিডিও ম্যানেজ (ভিউ, নাম বদল, ডিলিট)\n"
+        "📊 /stats — মোট ইউজার, ভিডিও, ভিউ, ডাউনলোড\n"
+        "👥 /users — ইউজার তালিকা\n"
+        "📣 /broadcast <লেখা> — সব ইউজারকে মেসেজ\n"
+        "💾 /backup — ভিডিও + অ্যাড লিংকের ব্যাকআপ ফাইল\n"
+        "💾 /importvideos — ব্যাকআপ ফাইল থেকে ভিডিও ফিরিয়ে আনো\n"
+        "💾 /exportusers — ইউজার লিস্ট ফাইল নাও\n"
+        "💾 /importusers — ইউজার লিস্ট ফিরিয়ে আনো"
+    )
+
+
+async def do_broadcast(bot, text):
+    """সব ইউজারকে মেসেজ পাঠাও। Returns (sent, failed)।"""
+    sent = 0
+    failed = 0
+    for user_id in get_all_user_ids():
+        try:
+            await bot.send_message(chat_id=user_id, text=text)
+            sent += 1
+        except Exception as exc:
+            failed += 1
+            logger.warning("Broadcast to %s failed: %s", user_id, exc)
+    return sent, failed
+
+
+def build_backup_text():
+    videos = [
+        {
+            "id": video_id,
+            "file_id": file_id,
+            "file_unique_id": file_unique_id,
+            "title": title,
+            "views": views,
+            "added_at": added_at,
+        }
+        for video_id, file_id, title, views, added_at, file_unique_id
+        in get_all_videos()
+    ]
+    data = {
+        "videos": videos,
+        "ad_links": [url for _id, url in get_ad_links()],
+    }
+    return (
+        "# SM Video Bot Backup — ভিডিও + সব অ্যাড লিংক\n"
+        "# ফিরিয়ে আনতে: এই ফাইলটায় রিপ্লাই দিয়ে /importvideos লিখো,\n"
+        "# অথবা ফাইল পাঠানোর সময় ক্যাপশনে /importvideos লিখো।\n"
+        + json.dumps(data, ensure_ascii=False, indent=1)
+    )
+
+
+async def send_backup(bot, chat_id):
+    total_videos, _views = get_video_stats()
+    tmp_path = os.path.join(tempfile.gettempdir(), "video_watch_backup.txt")
+    with open(tmp_path, "w", encoding="utf-8") as f:
+        f.write(build_backup_text())
+    try:
+        with open(tmp_path, "rb") as doc:
+            await bot.send_document(
+                chat_id=chat_id,
+                document=doc,
+                filename="video_watch_backup.txt",
+                caption=(
+                    f"💾 ব্যাকআপ: {total_videos}টা ভিডিও + অ্যাড লিংক।\n"
+                    "ফিরিয়ে আনতে ফাইলটায় রিপ্লাই দিয়ে /importvideos লিখো।"
+                ),
+            )
+    finally:
+        try:
+            os.remove(tmp_path)
+        except OSError:
+            pass
+
+
+def import_backup_data(data):
+    """ব্যাকআপ ডেটা থেকে ভিডিও/সেটিংস ফিরিয়ে আনো।
+
+    Returns (যোগ হওয়া ভিডিও, বাদ যাওয়া ভিডিও)।
+    """
+    added = 0
+    skipped = 0
+    all_rows = get_all_videos()
+    existing = {row[1] for row in all_rows}
+    existing_unique = {row[5] for row in all_rows if row[5]}
+    conn = db_connect()
+    try:
+        for item in data.get("videos", []):
+            file_id = (item.get("file_id") or "").strip()
+            unique_id = (item.get("file_unique_id") or "").strip()
+            if (
+                not file_id
+                or file_id in existing
+                or (unique_id and unique_id in existing_unique)
+            ):
+                skipped += 1
+                continue
+            conn.execute(
+                "INSERT INTO videos "
+                "(file_id, title, views, added_at, file_unique_id) "
+                "VALUES (?, ?, ?, ?, ?)",
+                (
+                    file_id,
+                    (item.get("title") or "")[:200],
+                    int(item.get("views") or 0),
+                    item.get("added_at") or "",
+                    unique_id,
+                ),
+            )
+            existing.add(file_id)
+            if unique_id:
+                existing_unique.add(unique_id)
+            added += 1
+        conn.commit()
+    finally:
+        conn.close()
+    # অ্যাড লিংক ফিরিয়ে আনো (আগের ব্যাকআপের একটা লিংকও চলবে)।
+    urls = list(data.get("ad_links") or [])
+    old_link = ((data.get("settings") or {}).get("ad_link") or "").strip()
+    if old_link:
+        urls.append(old_link)
+    existing_urls = {url for _id, url in get_ad_links()}
+    for url in urls:
+        url = (url or "").strip()
+        if url and url not in existing_urls:
+            add_ad_link(url)
+            existing_urls.add(url)
+    return added, skipped
+
+
+async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    track_user(query.from_user)
+    data = query.data or ""
+    chat_id = query.message.chat_id if query.message else query.from_user.id
+
+    if data.startswith("list:"):
+        try:
+            page = max(0, int(data.split(":", 1)[1]))
+        except ValueError:
+            page = 0
+        await query.answer()
+        markup, total = video_list_markup(page)
+        if markup is None:
+            await query.edit_message_text(EMPTY_VIDEOS_TEXT)
+            return
+        await query.edit_message_text(
+            video_list_text(page, total), reply_markup=markup
+        )
+        return
+
+    if data.startswith("watch:"):
+        try:
+            video_id = int(data.split(":", 1)[1])
+        except ValueError:
+            await query.answer("❌ ভিডিওটা পাওয়া যায়নি।", show_alert=True)
+            return
+        row = get_video(video_id)
+        if row is None:
+            await query.answer(
+                "❌ এই ভিডিওটা আর নেই, হয়তো ডিলিট করা হয়েছে।", show_alert=True
+            )
+            return
+        title = row[2]
+        ad_link = next_ad_link()
+        if not ad_link:
+            # কোনো অ্যাড লিংক নেই — ভিডিও সরাসরি পাঠিয়ে দাও।
+            await query.answer("▶️ ভিডিও চালু হচ্ছে...")
+            try:
+                await send_watch_video(context.bot, chat_id, video_id)
+            except Exception as exc:
+                logger.warning("Watch video send failed: %s", exc)
+                await context.bot.send_message(
+                    chat_id=chat_id,
+                    text="❌ ভিডিওটা পাঠানো যায়নি — একটু পরে আবার চেষ্টা করো।",
+                )
+            return
+        # অ্যাড গেট: অ্যাড বাটন + ভিডিও চালু করার বাটন।
+        # "ভিডিও চালু করুন" চাপলেই ভিডিও খুলবে — অ্যাডে ক্লিক
+        # করা হোক বা না হোক, জোর করে ক্লিক করানো হয় না।
+        await query.answer()
+        markup = InlineKeyboardMarkup(
+            [
+                [InlineKeyboardButton("🔗 অ্যাড দেখুন", url=ad_link)],
+                [
+                    InlineKeyboardButton(
+                        "▶️ ভিডিও চালু করুন", callback_data=f"play:{video_id}"
+                    )
+                ],
+            ]
+        )
+        await context.bot.send_message(
+            chat_id=chat_id,
+            text=(
+                f"🎬 {title}\n\n"
+                "📢 ভিডিওটি চালু করার আগে একটি অ্যাড দেখানো হচ্ছে।\n"
+                "নিচের \"▶️ ভিডিও চালু করুন\" বাটনে চাপ দিলেই ভিডিও খুলে যাবে।"
+            ),
+            reply_markup=markup,
+        )
+        return
+
+    if data.startswith("play:"):
+        try:
+            video_id = int(data.split(":", 1)[1])
+        except ValueError:
+            await query.answer("❌ ভিডিওটা পাওয়া যায়নি।", show_alert=True)
+            return
+        if get_video(video_id) is None:
+            await query.answer(
+                "❌ এই ভিডিওটা আর নেই, হয়তো ডিলিট করা হয়েছে।", show_alert=True
+            )
+            return
+        await query.answer("▶️ ভিডিও চালু হচ্ছে...")
+        try:
+            await send_watch_video(context.bot, chat_id, video_id)
+        except Exception as exc:
+            logger.warning("Watch video send failed: %s", exc)
+            await context.bot.send_message(
+                chat_id=chat_id,
+                text="❌ ভিডিওটা পাঠানো যায়নি — একটু পরে আবার চেষ্টা করো।",
+            )
+        return
+
+    # এরপরের সবকিছু শুধু অ্যাডমিনের জন্য।
+    if not is_admin(query.from_user.id):
+        await query.answer("❌ শুধু অ্যাডমিনের জন্য।", show_alert=True)
+        return
+
+    if data.startswith("edittitle:"):
+        try:
+            video_id = int(data.split(":", 1)[1])
+        except ValueError:
+            await query.answer("❌ ভিডিওটা পাওয়া যায়নি।", show_alert=True)
+            return
+        row = get_video(video_id)
+        if row is None:
+            await query.answer("❌ এই ভিডিওটা আর নেই।", show_alert=True)
+            return
+        context.user_data["awaiting"] = f"edit_title:{video_id}"
+        await query.answer()
+        await context.bot.send_message(
+            chat_id=chat_id,
+            text=(
+                f"✏️ #{video_id} — এখনকার নাম: {row[2]}\n\n"
+                "নতুন নামটা লিখে পাঠাও। বাতিল করতে লিখো: বাতিল"
+            ),
+        )
+        return
+
+    if data.startswith("del:") or data.startswith("delok:"):
+        try:
+            video_id = int(data.split(":", 1)[1])
+        except ValueError:
+            await query.answer("❌ ভিডিওটা পাওয়া যায়নি।", show_alert=True)
+            return
+        row = get_video(video_id)
+        if row is None:
+            await query.answer("❌ এই ভিডিওটা আগেই ডিলিট করা হয়েছে।", show_alert=True)
+            return
+        title = row[2]
+        if data.startswith("del:"):
+            await query.answer()
+            markup = InlineKeyboardMarkup(
+                [
+                    [
+                        InlineKeyboardButton(
+                            "🗑 হ্যাঁ, ডিলিট করো", callback_data=f"delok:{video_id}"
+                        ),
+                        InlineKeyboardButton(
+                            "↩️ না, থাক", callback_data="admin:videos:0"
+                        ),
+                    ]
+                ]
+            )
+            await query.edit_message_text(
+                f"⚠️ সত্যিই ডিলিট করবে?\n\n🎬 #{video_id} — {title}",
+                reply_markup=markup,
+            )
+            return
+        delete_video(video_id)
+        await query.answer("🗑 ভিডিও ডিলিট হয়েছে।")
+        text, markup = admin_videos_text_markup(0)
+        await query.edit_message_text(
+            f"🗑 ডিলিট হয়েছে: #{video_id} — {title}\n\n{text}",
+            reply_markup=markup,
+        )
+        return
+
+    if data.startswith("delad:") or data.startswith("deladok:"):
+        try:
+            link_id = int(data.split(":", 1)[1])
+        except ValueError:
+            await query.answer("❌ লিংকটা পাওয়া যায়নি।", show_alert=True)
+            return
+        url = ""
+        for existing_id, existing_url in get_ad_links():
+            if existing_id == link_id:
+                url = existing_url
+                break
+        if not url:
+            await query.answer("❌ এই লিংকটা আগেই ডিলিট করা হয়েছে।", show_alert=True)
+            return
+        if data.startswith("delad:"):
+            await query.answer()
+            markup = InlineKeyboardMarkup(
+                [
+                    [
+                        InlineKeyboardButton(
+                            "🗑 হ্যাঁ, ডিলিট করো",
+                            callback_data=f"deladok:{link_id}",
+                        ),
+                        InlineKeyboardButton(
+                            "↩️ না, থাক", callback_data="admin:adlinks"
+                        ),
+                    ]
+                ]
+            )
+            await query.edit_message_text(
+                f"⚠️ সত্যিই এই অ্যাড লিংকটা ডিলিট করবে?\n\n🔗 {url}",
+                reply_markup=markup,
+            )
+            return
+        delete_ad_link(link_id)
+        await query.answer("🗑 অ্যাড লিংক ডিলিট হয়েছে।")
+        text, markup = ad_links_text_markup()
+        await query.edit_message_text(
+            f"🗑 ডিলিট হয়েছে: {url}\n\n{text}", reply_markup=markup
+        )
+        return
+
+    if data.startswith("admin:"):
+        action = data.split(":", 1)[1]
+        await query.answer()
+        if action == "stats":
+            await query.edit_message_text(stats_text())
+        elif action.startswith("videos"):
+            page = 0
+            parts = action.split(":")
+            if len(parts) > 1:
+                try:
+                    page = max(0, int(parts[1]))
+                except ValueError:
+                    page = 0
+            text, markup = admin_videos_text_markup(page)
+            await query.edit_message_text(text, reply_markup=markup)
+        elif action == "users":
+            await query.edit_message_text(users_text(), parse_mode="HTML")
+        elif action == "adlinks":
+            text, markup = ad_links_text_markup()
+            await query.edit_message_text(text, reply_markup=markup)
+        elif action == "addad":
+            context.user_data["awaiting"] = "ad_link"
+            total = len(get_ad_links())
+            await context.bot.send_message(
+                chat_id=chat_id,
+                text=(
+                    f"➕ নতুন অ্যাড লিংক যোগ করো (এখন মোট {total}টা আছে)\n\n"
+                    "অ্যাডের ডাইরেক্ট লিংকটা পাঠাও (https:// দিয়ে শুরু)।\n"
+                    "যত খুশি লিংক একে একে যোগ করা যাবে।\n"
+                    "বাতিল করতে লিখো: বাতিল"
+                ),
+            )
+        elif action == "broadcast":
+            context.user_data["awaiting"] = "broadcast"
+            await context.bot.send_message(
+                chat_id=chat_id,
+                text=(
+                    "📢 সব ইউজারকে যে মেসেজটা পাঠাতে চাও, সেটা লিখে পাঠাও।\n"
+                    "বাতিল করতে লিখো: বাতিল"
+                ),
+            )
+        elif action == "backup":
+            await send_backup(context.bot, chat_id)
+        elif action == "help":
+            await query.edit_message_text(admin_help_text())
+        return
+
+    await query.answer()
 
 
 # ---------------- Admin commands ----------------
@@ -554,12 +1687,7 @@ async def cmd_stats(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not is_admin(update.message.from_user.id):
         await update.message.reply_text("❌ শুধু অ্যাডমিন এই কমান্ড ব্যবহার করতে পারবে।")
         return
-    await update.message.reply_text(
-        f"📊 {BOT_NAME} — Stats\n\n"
-        f"👥 মোট ইউজার: {get_user_count()}\n"
-        f"💾 সংরক্ষণ: {db_storage_label()}\n"
-        f"📥 মোট ভিডিও ডাউনলোড হয়েছে: {_total_downloads}"
-    )
+    await update.message.reply_text(stats_text())
 
 
 async def cmd_broadcast(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -686,6 +1814,125 @@ async def cmd_importusers(update: Update, context: ContextTypes.DEFAULT_TYPE):
             pass
 
 
+async def _admin_only(update):
+    if is_admin(update.message.from_user.id):
+        return True
+    await update.message.reply_text("❌ শুধু অ্যাডমিন এই কমান্ড ব্যবহার করতে পারবে।")
+    return False
+
+
+async def cmd_admin(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not await _admin_only(update):
+        return
+    await show_admin_panel(update.message.reply_text)
+
+
+async def cmd_setad(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not await _admin_only(update):
+        return
+    arg = " ".join(context.args).strip()
+    if not arg:
+        text, markup = ad_links_text_markup()
+        await update.message.reply_text(
+            text
+            + "\n\nশর্টকাট: /setad <লিংক> লিখলেও নতুন লিংক যোগ হয়ে যাবে।",
+            reply_markup=markup,
+        )
+        return
+    if arg.lower() in ("off", "বন্ধ", "none", "remove"):
+        clear_ad_links()
+        await update.message.reply_text(
+            "✅ সব অ্যাড লিংক মুছে ফেলা হয়েছে। এখন ভিডিও সরাসরি খুলে যাবে।"
+        )
+        return
+    if not (arg.startswith("http://") or arg.startswith("https://")):
+        await update.message.reply_text(
+            "❌ এটা ঠিক লিংক মনে হচ্ছে না।\n"
+            "লিংকটা https:// দিয়ে শুরু হতে হবে।\n"
+            "যেমন: /setad https://example.com/..."
+        )
+        return
+    _link_id, total = add_ad_link(arg)
+    await update.message.reply_text(
+        "✅ অ্যাড লিংক যোগ হয়েছে!\n\n"
+        f"🔗 {arg}\n\n"
+        f"এখন মোট {total}টা অ্যাড লিংক আছে — ঘুরিয়ে ঘুরিয়ে দেখাবে।"
+    )
+
+
+async def cmd_videos(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not await _admin_only(update):
+        return
+    text, markup = admin_videos_text_markup(0)
+    await update.message.reply_text(text, reply_markup=markup)
+
+
+async def cmd_backup(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not await _admin_only(update):
+        return
+    await send_backup(context.bot, update.effective_chat.id)
+
+
+async def cmd_importvideos(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not await _admin_only(update):
+        return
+    doc = None
+    reply = update.message.reply_to_message
+    if reply is not None and reply.document is not None:
+        doc = reply.document
+    elif update.message.document is not None:
+        doc = update.message.document
+    if doc is None:
+        await update.message.reply_text(
+            "ব্যবহার: ব্যাকআপ .txt ফাইলটায় রিপ্লাই দিয়ে /importvideos লিখো, "
+            "অথবা ফাইলটা পাঠানোর সময় ক্যাপশনে /importvideos লিখো।"
+        )
+        return
+    tmp_path = os.path.join(
+        tempfile.gettempdir(), f"import_videos_{doc.file_unique_id}.txt"
+    )
+    try:
+        tg_file = await doc.get_file()
+        await tg_file.download_to_drive(tmp_path)
+        with open(tmp_path, "r", encoding="utf-8", errors="ignore") as f:
+            content = f.read()
+        # ব্যাকআপ ফাইলের উপরের # লাইনগুলো বাদ দিয়ে JSON অংশটা নাও।
+        json_text = "\n".join(
+            line for line in content.splitlines()
+            if not line.lstrip().startswith("#")
+        ).strip()
+        data = json.loads(json_text)
+        added, skipped = import_backup_data(data)
+        total_videos, _views = get_video_stats()
+        await update.message.reply_text(
+            f"✅ ব্যাকআপ ফিরিয়ে আনা হয়েছে।\n"
+            f"🎬 নতুন যোগ হয়েছে: {added}টা ভিডিও "
+            f"(আগে থেকেই ছিল বলে বাদ: {skipped}টা)\n"
+            f"🎬 মোট ভিডিও এখন: {total_videos}\n"
+            f"🔗 মোট অ্যাড লিংক এখন: {len(get_ad_links())}টা"
+        )
+    except Exception as exc:
+        logger.warning("importvideos failed: %s", exc)
+        await update.message.reply_text(
+            "❌ ফাইলটা পড়া যায়নি — এটা কি 💾 Backup থেকে নেওয়া "
+            "video_watch_backup.txt ফাইলটাই তো?"
+        )
+    finally:
+        try:
+            os.remove(tmp_path)
+        except OSError:
+            pass
+
+
+async def handle_import_document(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """ক্যাপশনে /importvideos বা /importusers লিখে ফাইল পাঠালে।"""
+    caption = (update.message.caption or "").strip()
+    if caption.startswith("/importvideos"):
+        await cmd_importvideos(update, context)
+    elif caption.startswith("/importusers"):
+        await cmd_importusers(update, context)
+
+
 # ---------------- Main ----------------
 
 def main():
@@ -701,6 +1948,28 @@ def main():
     application.add_handler(CommandHandler("users", cmd_users))
     application.add_handler(CommandHandler("exportusers", cmd_exportusers))
     application.add_handler(CommandHandler("importusers", cmd_importusers))
+    # ভিডিও দেখার ফিচার + অ্যাডমিন প্যানেল
+    application.add_handler(CommandHandler("admin", cmd_admin))
+    application.add_handler(CommandHandler("setad", cmd_setad))
+    application.add_handler(CommandHandler("videos", cmd_videos))
+    application.add_handler(CommandHandler("backup", cmd_backup))
+    application.add_handler(CommandHandler("importvideos", cmd_importvideos))
+    application.add_handler(CallbackQueryHandler(handle_callback))
+    # অ্যাডমিনের ভিডিও আপলোড (সরাসরি ভিডিও বা ফাইল হিসেবে পাঠানো ভিডিও)।
+    application.add_handler(
+        MessageHandler(
+            (filters.VIDEO | filters.Document.VIDEO) & ~filters.COMMAND,
+            handle_video_upload,
+        )
+    )
+    # ক্যাপশনে /importvideos বা /importusers লিখে পাঠানো ব্যাকআপ ফাইল।
+    application.add_handler(
+        MessageHandler(
+            filters.Document.ALL
+            & filters.CaptionRegex(r"^/import(videos|users)"),
+            handle_import_document,
+        )
+    )
     application.add_handler(MessageHandler(filters.PHOTO, handle_photo))
     application.add_handler(
         MessageHandler(filters.TEXT & ~filters.COMMAND, handle_text)
