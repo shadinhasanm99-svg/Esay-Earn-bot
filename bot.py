@@ -7,17 +7,20 @@ YouTube, TikTok, Facebook বা Instagram ভিডিওর লিংক প�
 এর সাথে "🎬 ভিডিও দেখুন" অপশনও আছে (২০২৬-১২-১১ যোগ করা):
 অ্যাডমিন বটে ভিডিও আপলোড দিলে সবাই ভিডিও দেখতে পারে।
 অনেক ভিডিও (যেমন ২০০টা) একসাথে এলে ফোনে সমস্যা হয় বলে
-ভিডিও আসে ৫০টা করে (২০২৬-১২-১২): "🎬 ভিডিও দেখুন" চাপলে
+ভিডিও আসে ২০টা করে (২০২৬-১২-১২): "🎬 ভিডিও দেখুন" চাপলে
 দুইটা বাটন আসে — "🆕 New Video" চাপলে সবচেয়ে নতুন
-আপলোড করা প্রথম ৫০টা, আর "🕰️ Old Video" চাপলে তার
-আগের ৫০টা; Old আবার চাপলে তারও আগের ৫০টা — এভাবে
-৫০টা করে শেষ পর্যন্ত। প্রতিটা বাটন চাপলেই নতুন করে
-"▶️ প্লে করুন" বাটন আসে — ওটা চাপলে অ্যাড খোলে (জোর করে
-ক্লিক করানো হয় না), আর চাপ দেওয়ার ৫ সেকেন্ড পর ওই
-৫০টা ভিডিও অ্যালবাম আকারে (১০টা করে) এসে পড়ে। ব্যাচের
-পর New/Old বাটন দুটো আবার দেখা যায়, যাতে ব্যাক দিয়ে
-বটে এসে পরের ব্যাচ নেওয়া যায়। একবারে কয়টা ভিডিও আসবে
-সেটা অ্যাডমিন প্যানেল থেকে বদলানো যায় (১০–১০০, ডিফল্ট ৫০)।
+আপলোড করা প্রথম ২০টা, আর "🕰️ Old Video" চাপলে তার
+আগের ২০টা; Old আবার চাপলে তারও আগের ২০টা — এভাবে
+২০টা করে শেষ পর্যন্ত। প্রতিটা বাটন চাপলেই নতুন করে
+"▶️ প্লে করুন" বাটন আসে — ওটা চাপলেই সরাসরি ব্রাউজারে
+অ্যাড খোলে, আলাদা লিংকে চাপ দিতে হয় না (জোর করে ক্লিক
+করানো হয় না), আর চাপ দেওয়ার ৫ সেকেন্ড পর ওই ২০টা
+ভিডিও অ্যালবাম আকারে (১০টা করে) এসে পড়ে। ব্যাচের পর
+New/Old বাটন দুটো আবার দেখা যায়, যাতে ব্যাক দিয়ে বটে
+এসে পরের ব্যাচ নেওয়া যায়; ৫ মিনিট পর ভিডিওর কপির
+সাথে বাটন দুটোও মুছে যায় আর হোম মেনু ফিরে আসে।
+একবারে কয়টা ভিডিও আসবে সেটা অ্যাডমিন প্যানেল থেকে
+বদলানো যায় (১০–১০০, ডিফল্ট ২০)।
 "অ্যাড দেখুন" নামে কোনো বাটন থাকে না। ৫ মিনিট পর
 চ্যাটে পাঠানো কপিগুলো অটোমেটিক মুছে যায় (ডিলিটের হিসাব
 ডেটাবেসে থাকে বলে বট restart/redeploy হলেও মুছবে), আবার দেখতে
@@ -193,7 +196,7 @@ PAGE_SIZE = 10  # অ্যাডমিনের ভিডিও ম্যান
 # ডেটাবেস থেকে মোছা হয় না — শুধু চ্যাটের কপি মোছে।
 VIDEO_AD_DELAY_SECONDS = 5  # প্লে করুন চাপার কত সেকেন্ড পর ভিডিও আসবে
 VIDEO_AUTO_REMOVE_SECONDS = 300  # ৫ মিনিট
-VIDEO_BATCH_SIZE = 50  # একবারে কয়টা ভিডিও আসবে (New/Old ব্যাচ)
+VIDEO_BATCH_SIZE = 20  # একবারে কয়টা ভিডিও আসবে (New/Old ব্যাচ)
 # chat_id -> {"task": asyncio.Task, "token": str}
 _watch_sessions = {}
 # chat_id -> New/Old বাটনের মেসেজের id (একটাই থাকবে, পুরনোটা মুছে যায়)
@@ -838,7 +841,7 @@ def get_ad_delay_seconds():
 
 def get_video_batch_size():
     """একবারে (New/Old এক চাপে) কয়টা ভিডিও আসবে — প্যানেল থেকে
-    বদলানো যায় (১০–১০০), ডিফল্ট ৫০।"""
+    বদলানো যায় (১০–১০০), ডিফল্ট ২০।"""
     try:
         return max(10, min(100, int(get_setting(
             "video_batch_size", str(VIDEO_BATCH_SIZE)))))
@@ -1660,7 +1663,8 @@ def watch_buttons_text(total):
         f"অ্যাড খুলবে আর {bn_num(get_ad_delay_seconds())} সেকেন্ড পর "
         "ভিডিও এসে পড়বে।\n"
         f"⏳ ভিডিওগুলো {video_auto_remove_text()} পর চ্যাট থেকে "
-        "অটোমেটিক মুছে যাবে, বাটন দুটো থেকে যাবে।"
+        "অটোমেটিক মুছে যাবে, তখন বাটন দুটোও মুছে গিয়ে "
+        "হোম মেনু ফিরে আসবে।"
     )
 
 
@@ -1673,10 +1677,12 @@ def video_play_prompt_markup():
 
 
 async def send_watch_buttons(bot, chat_id, next_old_batch=1,
-                             total=None, note=None):
+                             total=None, note=None, delete_at=None):
     """New/Old বাটনের মেসেজ পাঠাও — আগের বাটন মেসেজটা মুছে
-    একটাই রাখো। এই মেসেজ অটো-ডিলিট হয় না, যাতে ভিডিও দেখে
-    ব্যাক দিয়ে এলে বাটন দুটো সামনেই থাকে।"""
+    একটাই রাখো। ব্যাচের পরের বাটনে delete_at দিলে ভিডিওর
+    কপির সাথেই (৫ মিনিট পর) বাটন দুটোও মুছে যায়, তারপর
+    সেশন হোম মেনু পাঠায়। delete_at না দিলে (শুরুর প্রম্পট /
+    শেষ হওয়ার নোট) বাটন থেকে যায়।"""
     if total is None:
         total, _views = get_video_stats()
     text = watch_buttons_text(total)
@@ -1694,6 +1700,11 @@ async def send_watch_buttons(bot, chat_id, next_old_batch=1,
         reply_markup=watch_buttons_markup(next_old_batch),
     )
     _watch_buttons_messages[chat_id] = message.message_id
+    if delete_at is not None:
+        record_pending_deletes(chat_id, [message.message_id], delete_at)
+        _schedule_delayed_delete(
+            bot, chat_id, [message.message_id], delete_at
+        )
     return message
 
 
@@ -1706,9 +1717,11 @@ async def show_video_play_prompt(send_func):
             video_play_prompt_text(total),
             reply_markup=video_play_prompt_markup(),
         )
-    # New/Old বাটনের মেসেজ অটো-ডিলিট হয় না — ভিডিও দেখে
-    # ব্যাক দিয়ে এলে বাটন দুটো সামনেই থাকবে। পুরনো বাটন
-    # মেসেজ থাকলে পরেরবার পাঠানোর সময় সেটা মুছে একটাই থাকে।
+    # শুরুর New/Old বাটনের মেসেজ অটো-ডিলিট হয় না — এখান
+    # থেকেই প্রথম ব্যাচ শুরু হয়। ব্যাচের পরের বাটন মেসেজ
+    # ভিডিওর কপির সাথেই মুছে যায় (send_watch_buttons-এ
+    # delete_at)। পুরনো বাটন মেসেজ থাকলে পরেরবার পাঠানোর
+    # সময় সেটা মুছে একটাই থাকে।
     chat_id = getattr(message, "chat_id", None)
     message_id = getattr(message, "message_id", None)
     if chat_id and message_id and total > 0:
@@ -1916,13 +1929,13 @@ async def _post_init(application):
 
 async def _send_all_watch_videos(bot, chat_id, message_ids=None,
                                  delete_at=None, batch_index=0):
-    """এক ব্যাচের ভিডিও পাঠাও (ডিফল্ট ৫০টা)।
+    """এক ব্যাচের ভিডিও পাঠাও (ডিফল্ট ২০টা)।
 
-    batch 0 = সবচেয়ে নতুন ৫০টা (New Video), batch 1, 2, ... =
-    তার আগের ৫০টা করে (Old Video)। সব ভিডিও একসাথে পাঠালে
+    batch 0 = সবচেয়ে নতুন ২০টা (New Video), batch 1, 2, ... =
+    তার আগের ২০টা করে (Old Video)। সব ভিডিও একসাথে পাঠালে
     (যেমন ২০০টা) ফোনে সমস্যা হয়, তাই একবারে এক ব্যাচই যায়।
     Telegram অ্যালবামে একবারে সর্বোচ্চ ১০টা ভিডিও যায়, তাই
-    ৫০টা যায় পরপর ৫টা অ্যালবামে।
+    ২০টা যায় পরপর ২টা অ্যালবামে।
     পাঠানো প্রতিটা মেসেজ সাথে সাথেই pending_deletes-এ লেখা
     হয় (delete_at সময়ে মুছবে) — মাঝপথে বট restart হলেও
     কপিগুলো আটকে থাকবে না। message_ids তালিকাটা বাইরে থেকে
@@ -2025,6 +2038,7 @@ async def _run_video_watch_session(
     batch_index=0
 ):
     message_ids = []
+    completed_normally = False
     # কপিগুলো কখন মুছবে — হিসাবটা ডেটাবেসে লেখা থাকে বলে এই
     # সেশন/বট restart হয়ে গেলেও sweeper ঠিক সময়ে মুছে দেবে।
     delete_at = (
@@ -2053,14 +2067,17 @@ async def _run_video_watch_session(
             bot, chat_id, message_ids=message_ids, delete_at=delete_at,
             batch_index=batch_index,
         )
-        # ব্যাচের পর New/Old বাটন দুটো আবার দেখাও (অটো-ডিলিট
-        # হবে না) — ভিডিও দেখে ব্যাক দিয়ে এলে সামনেই থাকবে।
-        # Old-এ পরের ব্যাচের নম্বর থাকে, তাই আবার Old চাপলেই
-        # তার আগের ৫০টা আসবে।
+        # ব্যাচের পর New/Old বাটন দুটো আবার দেখাও — ভিডিও
+        # দেখে ব্যাক দিয়ে এলে সামনেই থাকবে। Old-এ পরের
+        # ব্যাচের নম্বর থাকে, তাই আবার Old চাপলেই তার আগের
+        # ২০টা আসবে। বাটন মেসেজটা ভিডিওর কপির সাথেই
+        # (একই delete_at) মুছে যাবে, তারপর হোম মেনু আসবে।
         try:
-            await send_watch_buttons(
-                bot, chat_id, next_old_batch=batch_index + 1, total=total
+            buttons_message = await send_watch_buttons(
+                bot, chat_id, next_old_batch=batch_index + 1,
+                total=total, delete_at=delete_at,
             )
+            message_ids.append(buttons_message.message_id)
         except Exception as exc:
             logger.warning("watch buttons send failed: %s", exc)
         if sent == 0:
@@ -2088,6 +2105,7 @@ async def _run_video_watch_session(
         # হিসাব থেকে sweeper মুছে দেবে।
         if get_auto_remove_seconds() > 0:
             await asyncio.sleep(get_auto_remove_seconds())
+        completed_normally = True
     except asyncio.CancelledError:
         await _delete_chat_messages(bot, chat_id, message_ids)
         raise
@@ -2111,6 +2129,24 @@ async def _run_video_watch_session(
         if current and current.get("token") == token:
             _watch_sessions.pop(chat_id, None)
             await _delete_chat_messages(bot, chat_id, message_ids)
+            # মেয়াদ শেষে কপি+বাটন মুছে গেলে হোমে ফেরত যাও —
+            # শুধু এই সেশনটাই এখনো চলমান থাকলে (নতুন New/Old
+            # চাপে বাতিল হলে নয়) আর একবারই। প্রাইভেট চ্যাটে
+            # chat_id-ই user_id, তাই অ্যাডমিন বাটনও ঠিক আসবে।
+            if completed_normally and chat_id > 0:
+                if _watch_buttons_messages.get(chat_id) in message_ids:
+                    _watch_buttons_messages.pop(chat_id, None)
+                try:
+                    await bot.send_message(
+                        chat_id=chat_id,
+                        text=(
+                            "🏠 হোমে ফিরে এসেছো — আবার ভিডিও "
+                            "দেখতে 🎬 ভিডিও দেখুন চাপ দাও।"
+                        ),
+                        reply_markup=main_menu(chat_id),
+                    )
+                except Exception as exc:
+                    logger.warning("home message send failed: %s", exc)
 
 
 async def start_video_watch_session(
@@ -2156,7 +2192,7 @@ async def show_video_ad_gate(bot, chat_id, prompt_message_id=None,
 
     New/Old যেটাই চাপা হোক, প্রতিবার নতুন মেসেজে অ্যাড গেট
     আসে। প্লে করুন চাপলে অ্যাড খুলবে, ৫ সেকেন্ড পর ওই
-    ব্যাচের ভিডিও (ডিফল্ট ৫০টা) এসে পড়বে — ব্যাক দিয়ে বটে
+    ব্যাচের ভিডিও (ডিফল্ট ২০টা) এসে পড়বে — ব্যাক দিয়ে বটে
     এলেই দেখা যাবে। অ্যাডে ক্লিক না করলেও ভিডিও আসবে, জোর
     করে ক্লিক করানো হয় না। ব্যাচে ভিডিও না থাকলে অ্যাড না
     দেখিয়ে শেষ হওয়ার কথা জানিয়ে বাটন দুটো আবার দেখানো হয়।
@@ -2214,10 +2250,13 @@ async def show_video_ad_gate(bot, chat_id, prompt_message_id=None,
         batch_label = f"🆕 New Video — সবচেয়ে নতুন {bn_num(len(batch_rows))}টা"
     else:
         batch_label = f"🕰️ Old Video — আগের {bn_num(len(batch_rows))}টা"
+    # গেটের লেখায় কখনো কাঁচা অ্যাড লিংক থাকবে না — বাটনটাই
+    # সরাসরি লিংক, চাপলেই ব্রাউজারে অ্যাড খোলে।
     text = (
         "▶️ প্লে করুন\n\n"
         f"{batch_label}\n"
-        "নিচের ▶️ প্লে করুন চাপ দাও — অ্যাড খুলবে।\n"
+        "নিচের ▶️ প্লে করুন বাটনে চাপ দিলেই সরাসরি ব্রাউজারে "
+        "অ্যাড খুলবে — আলাদা লিংকে চাপ দিতে হবে না।\n"
         f"{bn_num(get_ad_delay_seconds())} সেকেন্ড পর ভিডিওগুলো "
         "এসে পড়বে, ব্যাক দিয়ে বটে এসে দেখবে।"
     )
@@ -2895,7 +2934,7 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 text=(
                     f"🎬 এখন একবারে আসে: {get_video_batch_size()}টা ভিডিও\n\n"
                     "New/Old এক চাপে কয়টা ভিডিও আসবে, শুধু সংখ্যাটা "
-                    "লিখে পাঠাও (১০ থেকে ১০০, যেমন: 50)।\n"
+                    "লিখে পাঠাও (১০ থেকে ১০০, যেমন: 20)।\n"
                     "বাতিল করতে লিখো: বাতিল"
                 ),
             )
