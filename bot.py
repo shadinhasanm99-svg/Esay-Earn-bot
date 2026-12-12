@@ -259,6 +259,8 @@ TURSO_AUTH_TOKEN = os.environ.get("TURSO_AUTH_TOKEN", "")
 # Turso-তে একবার যাওয়া না গেলে (ভুল URL/token বা নেট সমস্যা)
 # বাকি সময়টায় ফাইলে চলবে — বট বন্ধ হবে না।
 _turso_unreachable = False
+_turso_unreachable_at = 0.0  # কখন Turso হারিয়েছে — ৬০ সেকেন্ড পর আবার চেষ্টা হবে
+TURSO_RETRY_SECONDS = 60
 
 # ---- স্পিড (২০২৬-১২-১১): একটাই স্থায়ী কানেকশন + মেমরি ক্যাশ ----
 # আগে প্রতিটা ডেটাবেস কাজে নতুন করে Turso কানেকশন খুলে
@@ -303,7 +305,7 @@ def _open_connection():
     "SELECT 1" যাচাইটা এখন শুধু কানেকশন খোলার সময় একবারই হয়,
     প্রতিটা কাজে নয়।
     """
-    global _turso_unreachable
+    global _turso_unreachable, _turso_unreachable_at
     if TURSO_DATABASE_URL and libsql is not None and not _turso_unreachable:
         try:
             conn = libsql.connect(
@@ -313,8 +315,11 @@ def _open_connection():
             return conn, True
         except Exception as exc:
             _turso_unreachable = True
+            _turso_unreachable_at = time.time()
             logger.warning("Turso-te jawa jayni (%s) — apatoto file-e cholche", exc)
-    return sqlite3.connect(DB_PATH, check_same_thread=False), False
+    conn = sqlite3.connect(DB_PATH, check_same_thread=False)
+    _ensure_tables(conn)  # ফলব্যাক ফাইলে টেবিল না থাকলে বট ভেঙে পড়বে
+    return conn, False
 
 
 def _ensure_tables(conn):
@@ -351,8 +356,34 @@ def _ensure_tables(conn):
 
 def _get_shared_conn():
     global _shared_conn, _shared_is_turso
+    global _turso_unreachable, _turso_unreachable_at
     if _shared_conn is None:
         _shared_conn, _shared_is_turso = _open_connection()
+    elif (
+        not _shared_is_turso
+        and _turso_unreachable
+        and TURSO_DATABASE_URL
+        and libsql is not None
+        and time.time() - _turso_unreachable_at >= TURSO_RETRY_SECONDS
+    ):
+        # Turso সাময়িকভাবে হারালে (যেমন 502) সারাজীবন ফাইলে আটকে
+        # থাকা যাবে না — ৬০ সেকেন্ড পর আবার যুক্ত হওয়ার চেষ্টা করো।
+        _turso_unreachable = False
+        try:
+            conn = libsql.connect(
+                TURSO_DATABASE_URL, auth_token=TURSO_AUTH_TOKEN
+            )
+            conn.execute("SELECT 1").fetchone()
+        except Exception as exc:
+            _turso_unreachable = True
+            _turso_unreachable_at = time.time()
+            logger.warning("Turso ekhono asheni (%s) — file-ei cholche", exc)
+        else:
+            _drop_shared_conn()
+            _shared_conn, _shared_is_turso = conn, True
+            _invalidate_videos_cache()
+            _invalidate_ad_links_cache()
+            logger.info("Turso abar jukto hoyeche — sthayi database-e fire gelam")
     return _shared_conn
 
 
@@ -375,7 +406,7 @@ def _is_sql_error(exc):
 def _run_db(method, sql, params):
     """স্থায়ী কানেকশনে SQL চালাও; কানেকশন ভাঙলে একবার আবার
     কানেক্ট করে চেষ্টা করো, তাও না হলে ফাইলে ফলব্যাক করো।"""
-    global _shared_conn, _shared_is_turso, _turso_unreachable
+    global _shared_conn, _shared_is_turso, _turso_unreachable, _turso_unreachable_at
     with _db_lock:
         conn = _get_shared_conn()
         try:
@@ -383,6 +414,16 @@ def _run_db(method, sql, params):
                 return getattr(conn, method)(sql)
             return getattr(conn, method)(sql, params)
         except Exception as exc:
+            if "no such table" in str(exc).lower():
+                # ফলব্যাক ফাইলে টেবিল না থাকলে বানিয়ে আবার চালাও —
+                # টেবিলের অভাবে বট চুপ করে থাকবে না।
+                try:
+                    _ensure_tables(conn)
+                    if params is None:
+                        return getattr(conn, method)(sql)
+                    return getattr(conn, method)(sql, params)
+                except Exception:
+                    raise exc
             if not _shared_is_turso or _is_sql_error(exc):
                 raise
             logger.warning("Turso connection hariye geche (%s) — abar connect korchi", exc)
@@ -399,6 +440,7 @@ def _run_db(method, sql, params):
                     raise
                 logger.warning("Turso-te abar jawa jayni (%s) — file-e cholche", exc2)
                 _turso_unreachable = True
+                _turso_unreachable_at = time.time()
                 _drop_shared_conn()
                 conn = sqlite3.connect(DB_PATH, check_same_thread=False)
                 _shared_conn, _shared_is_turso = conn, False
