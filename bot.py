@@ -1616,12 +1616,23 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
                     reply_markup=main_menu(user_id),
                 )
                 return
-            sent, failed = await do_broadcast(context.bot, text)
             await update.message.reply_text(
-                f"📣 Broadcast শেষ।\n\n✅ পাঠানো হয়েছে: {sent} জনকে\n"
-                f"❌ যায়নি: {failed} জনকে",
+                "📣 Broadcast শুরু হয়েছে, পেছনে পাঠানো হচ্ছে। "
+                "শেষ হলে জানিয়ে দেব, বট ব্যবহার করতে পারো।",
                 reply_markup=main_menu(user_id),
             )
+
+            async def _bg_broadcast():
+                sent, failed = await do_broadcast(context.bot, text)
+                try:
+                    await context.bot.send_message(
+                        chat_id=user_id,
+                        text=f"📣 Broadcast শেষ।\n\n✅ পাঠানো হয়েছে: {sent} জনকে\n❌ যায়নি: {failed} জনকে",
+                    )
+                except Exception:
+                    pass
+
+            asyncio.create_task(_bg_broadcast())
             return
 
     if text in menu_buttons:
@@ -2774,22 +2785,35 @@ def admin_help_text():
 
 
 async def do_broadcast(bot, text):
-    """সব ইউজারকে মেসেজ পাঠাও। Returns (sent, failed)।
+    """সব ইউজারকে মেসেজ পাঠাও — একসাথে ১০ জন করে (parallel)।
 
-    প্রতিটা পাঠানোর মাঝে ছোট্ট বিরতি থাকে (Telegram-এর সীমা
-    এড়াতে), আর এটা async বলে অন্য কমান্ড আটকায় না। ব্লক করা
-    ইউজার থাকলে সেটা failed হিসেবে গুনে এগিয়ে যায়।
+    আগে একজন একজন করে পাঠানো হতো, ৪০০-৫০০ ইউজারে অনেক মিনিট
+    লেগে বট আটকে থাকত। এখন ব্যাচে যায়, flood limit এলে অপেক্ষা
+    করে আবার চেষ্টা করে। Returns (sent, failed)।
     """
+    user_ids = get_all_user_ids()
     sent = 0
     failed = 0
-    for user_id in get_all_user_ids():
-        try:
-            await bot.send_message(chat_id=user_id, text=text)
-            sent += 1
-        except Exception as exc:
-            failed += 1
-            logger.warning("Broadcast to %s failed: %s", user_id, exc)
-        await asyncio.sleep(0.05)
+    sem = asyncio.Semaphore(10)
+
+    async def _send(uid):
+        nonlocal sent, failed
+        async with sem:
+            for attempt in range(3):
+                try:
+                    await bot.send_message(chat_id=uid, text=text)
+                    sent += 1
+                    return
+                except Exception as exc:
+                    wait = getattr(exc, "retry_after", None)
+                    if wait and attempt < 2:
+                        await asyncio.sleep(float(wait) + 1)
+                        continue
+                    failed += 1
+                    logger.warning("Broadcast to %s failed: %s", uid, exc)
+                    return
+
+    await asyncio.gather(*(_send(uid) for uid in user_ids))
     return sent, failed
 
 
@@ -3207,18 +3231,22 @@ async def cmd_broadcast(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not user_ids:
         await update.message.reply_text("❌ এখনো কোনো ইউজার নেই — কেউ বট ব্যবহার করেনি।")
         return
-    sent = 0
-    failed = 0
-    for user_id in user_ids:
-        try:
-            await context.bot.send_message(chat_id=user_id, text=text)
-            sent += 1
-        except Exception as exc:
-            failed += 1
-            logger.warning("Broadcast to %s failed: %s", user_id, exc)
     await update.message.reply_text(
-        f"📣 Broadcast শেষ।\n\n✅ পাঠানো হয়েছে: {sent} জনকে\n❌ যায়নি: {failed} জনকে"
+        f"📣 Broadcast শুরু হয়েছে ({len(user_ids)} জন), পেছনে পাঠানো হচ্ছে। শেষ হলে জানাব।"
     )
+    admin_chat = update.message.chat_id
+
+    async def _bg():
+        sent, failed = await do_broadcast(context.bot, text)
+        try:
+            await context.bot.send_message(
+                chat_id=admin_chat,
+                text=f"📣 Broadcast শেষ।\n\n✅ পাঠানো হয়েছে: {sent} জনকে\n❌ যায়নি: {failed} জনকে",
+            )
+        except Exception:
+            pass
+
+    asyncio.create_task(_bg())
 
 
 async def cmd_users(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -3289,18 +3317,29 @@ async def cmd_importusers(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 line = line.strip()
                 if line.isdigit():
                     ids.append(int(line))
-        conn = db_connect()
-        try:
-            before = conn.execute("SELECT COUNT(*) FROM users").fetchone()[0]
-            conn.executemany(
-                "INSERT OR IGNORE INTO users (user_id) VALUES (?)",
-                [(uid,) for uid in ids],
-            )
-            conn.commit()
-            after = conn.execute("SELECT COUNT(*) FROM users").fetchone()[0]
-            imported = after - before
-        finally:
-            conn.close()
+        def _do_import():
+            conn = db_connect()
+            try:
+                before = conn.execute("SELECT COUNT(*) FROM users").fetchone()[0]
+                # এক লাইনে ১০০ জন করে — executemany Turso-তে ৫০০ বার
+                # আলাদা নেটওয়ার্ক রাউন্ড-ট্রিপ করে বট আটকে দিত।
+                for i in range(0, len(ids), 100):
+                    chunk = ids[i:i + 100]
+                    marks = ",".join("( ? )" for _ in chunk)
+                    conn.execute(
+                        f"INSERT OR IGNORE INTO users (user_id) VALUES {marks}",
+                        tuple(chunk),
+                    )
+                conn.commit()
+                after = conn.execute("SELECT COUNT(*) FROM users").fetchone()[0]
+                return after - before
+            finally:
+                conn.close()
+
+        await update.message.reply_text(
+            f"⏳ {len(ids)} জন ইউজার ইম্পোর্ট হচ্ছে, একটু অপেক্ষা করো..."
+        )
+        imported = await asyncio.to_thread(_do_import)
         await update.message.reply_text(
             f"✅ {imported} জন নতুন ইউজার যোগ হয়েছে।\n"
             f"👥 মোট ইউজার এখন: {get_user_count()}"
