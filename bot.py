@@ -1988,58 +1988,117 @@ def video_batch_slice(batch_index):
     return rows[start:start + size], len(rows), size
 
 
-def watch_buttons_markup(next_old_batch=1):
-    """New / Old দুইটা বাটন। Old-এর callback-এ পরের ব্যাচের
-    নম্বর থাকে, তাই বট restart হলেও হিসাব হারায় না।"""
-    size_bn = bn_num(get_video_batch_size())
-    return InlineKeyboardMarkup(
-        [[
-            InlineKeyboardButton(
-                f"🆕 New Video (নতুন {size_bn}টা)",
-                callback_data="videos:new",
-            ),
-            InlineKeyboardButton(
-                f"🕰️ Old Video (আগের {size_bn}টা)",
-                callback_data=f"videos:old:{max(1, int(next_old_batch))}",
-            ),
-        ]]
-    )
+RANGES_PER_PAGE = 24  # এক পেজে ২৪টা range বাটন (৪টা করে ৬ সারি)
+RANGES_PER_ROW = 4
 
 
-def watch_buttons_text(total):
+def video_range_count(total):
+    """মোট ভিডিও থেকে কয়টা range বাটন হবে — নতুন ভিডিও
+    উঠলেই হিসাব নিজে নিজে বেড়ে যায়, ডিলিট হলে কমে।"""
+    size = get_video_batch_size()
+    if total <= 0:
+        return 0
+    return (int(total) + size - 1) // size
+
+
+def range_label(batch_index, count=None):
+    """batch 0 -> ১–২০ (সবচেয়ে নতুন), batch 1 -> ২১–৪০ ..."""
+    size = get_video_batch_size()
+    start = max(0, int(batch_index)) * size + 1
+    end = start + (int(count) if count else size) - 1
+    return f"{bn_num(start)}–{bn_num(end)}"
+
+
+def watch_buttons_markup(total=None, page=0):
+    """সব ভিডিওর range বাটন: ১–২০, ২১–৪০, ৪১–৬০ ...
+    ১–২০ = সবচেয়ে নতুন ২০টা। বাটন বেশি হলে পেজে ভাগ
+    (আগের/পরের), যাতে মেসেজ বিশাল না হয় — ৮৮১–৯০০-এর
+    মতো দূরের range-ও দুই-তিন চাপেই পাওয়া যায়।"""
+    if total is None:
+        total, _views = get_video_stats()
+    total = int(total)
+    size = get_video_batch_size()
+    ranges = video_range_count(total)
+    pages = max(1, (ranges + RANGES_PER_PAGE - 1) // RANGES_PER_PAGE)
+    page = min(max(0, int(page)), pages - 1)
+    first = page * RANGES_PER_PAGE
+    last = min(ranges, first + RANGES_PER_PAGE)
+    rows = []
+    row = []
+    for batch_index in range(first, last):
+        start = batch_index * size + 1
+        end = min(total, start + size - 1)
+        row.append(InlineKeyboardButton(
+            f"{bn_num(start)}–{bn_num(end)}",
+            callback_data=f"videos:range:{batch_index}",
+        ))
+        if len(row) == RANGES_PER_ROW:
+            rows.append(row)
+            row = []
+    if row:
+        rows.append(row)
+    if pages > 1:
+        nav = []
+        if page > 0:
+            nav.append(InlineKeyboardButton(
+                "⬅️ আগের", callback_data=f"videos:page:{page - 1}"))
+        nav.append(InlineKeyboardButton(
+            f"পেজ {bn_num(page + 1)}/{bn_num(pages)}",
+            callback_data="videos:page:current"))
+        if page < pages - 1:
+            nav.append(InlineKeyboardButton(
+                "পরের ➡️", callback_data=f"videos:page:{page + 1}"))
+        rows.append(nav)
+    return InlineKeyboardMarkup(rows)
+
+
+def watch_buttons_text(total, page=0):
     size_bn = bn_num(get_video_batch_size())
-    return (
+    ranges = video_range_count(total)
+    pages = max(1, (ranges + RANGES_PER_PAGE - 1) // RANGES_PER_PAGE)
+    page = min(max(0, int(page)), pages - 1)
+    text = (
         f"🎬 মোট {bn_num(total)}টা ভিডিও আছে।\n\n"
-        f"🆕 New Video — সবচেয়ে নতুন {size_bn}টা\n"
-        f"🕰️ Old Video — আগের {size_bn}টা করে, "
-        "চাপলেই পরের পুরনোগুলো আসবে\n\n"
-        "বাটনে চাপ দিলে ▶️ প্লে করুন বাটন আসবে, ওটা চাপলে "
+        f"নিচের বাটনগুলো {size_bn}টা করে ভাগ করা — "
+        f"১–{size_bn} মানে সবচেয়ে নতুন {size_bn}টা, "
+        "তারপরের বাটনে তার আগেরগুলো, এভাবে সব ভিডিও।\n"
+        "যেই নম্বরের ভিডিও দেখতে চাও, সেই বাটনে চাপ দাও।"
+    )
+    if pages > 1:
+        text += (
+            f"\nবাটন অনেক বলে পেজে ভাগ করা আছে "
+            f"(পেজ {bn_num(page + 1)}/{bn_num(pages)}) — "
+            "দূরের নম্বরে যেতে পরের ➡️ চাপ দাও।"
+        )
+    text += (
+        "\n\nবাটনে চাপ দিলে ▶️ প্লে করুন বাটন আসবে, ওটা চাপলে "
         f"অ্যাড খুলবে আর {bn_num(get_ad_delay_seconds())} সেকেন্ড পর "
         "ভিডিও এসে পড়বে।\n"
         f"⏳ ভিডিওগুলো {video_auto_remove_text()} পর চ্যাট থেকে "
-        "অটোমেটিক মুছে যাবে, তখন বাটন দুটোও মুছে গিয়ে "
+        "অটোমেটিক মুছে যাবে, তখন বাটনগুলোও মুছে গিয়ে "
         "হোম মেনু ফিরে আসবে।"
     )
+    return text
 
 
 def video_play_prompt_text(total):
     return watch_buttons_text(total)
 
 
-def video_play_prompt_markup():
-    return watch_buttons_markup(1)
+def video_play_prompt_markup(total=None):
+    return watch_buttons_markup(total, page=0)
 
 
-async def send_watch_buttons(bot, chat_id, next_old_batch=1,
-                             total=None, note=None, delete_at=None):
-    """New/Old বাটনের মেসেজ পাঠাও — আগের বাটন মেসেজটা মুছে
+async def send_watch_buttons(bot, chat_id, total=None, note=None,
+                             delete_at=None, page=0):
+    """Range বাটনের মেসেজ পাঠাও — আগের বাটন মেসেজটা মুছে
     একটাই রাখো। ব্যাচের পরের বাটনে delete_at দিলে ভিডিওর
     কপির সাথেই (৫ মিনিট পর) বাটন দুটোও মুছে যায়, তারপর
     সেশন হোম মেনু পাঠায়। delete_at না দিলে (শুরুর প্রম্পট /
     শেষ হওয়ার নোট) বাটন থেকে যায়।"""
     if total is None:
         total, _views = get_video_stats()
-    text = watch_buttons_text(total)
+    text = watch_buttons_text(total, page=page)
     if note:
         text = note + "\n\n" + text
     old_id = _watch_buttons_messages.pop(chat_id, None)
@@ -2053,7 +2112,7 @@ async def send_watch_buttons(bot, chat_id, next_old_batch=1,
             pass
     message = await bot.send_message(
         chat_id=chat_id, text=text,
-        reply_markup=watch_buttons_markup(next_old_batch),
+        reply_markup=watch_buttons_markup(total, page=page),
     )
     _watch_buttons_messages[chat_id] = message.message_id
     if delete_at is not None:
@@ -2072,7 +2131,7 @@ async def show_video_play_prompt(send_func):
     else:
         message = await send_func(
             video_play_prompt_text(total),
-            reply_markup=video_play_prompt_markup(),
+            reply_markup=video_play_prompt_markup(total),
         )
     # শুরুর New/Old বাটনের মেসেজ অটো-ডিলিট হয় না — এখান
     # থেকেই প্রথম ব্যাচ শুরু হয়। ব্যাচের পরের বাটন মেসেজ
@@ -2359,10 +2418,9 @@ async def _send_all_watch_videos(bot, chat_id, message_ids=None,
     if delete_at is None:
         delete_at = time.time() + get_auto_remove_seconds()
 
+    batch_label = f"🎬 {range_label(batch_index, len(rows))} নম্বর ভিডিও"
     if batch_index <= 0:
-        batch_label = f"🆕 New Video — সবচেয়ে নতুন {bn_num(len(rows))}টা"
-    else:
-        batch_label = f"🕰️ Old Video — আগের {bn_num(len(rows))}টা"
+        batch_label += " (সবচেয়ে নতুন)"
     sent = 0
     failed = 0
     header = await bot.send_message(
@@ -2371,7 +2429,7 @@ async def _send_all_watch_videos(bot, chat_id, message_ids=None,
             f"{batch_label} (মোট {bn_num(total)}টা ভিডিও)\n"
             f"⏳ {video_auto_remove_text()} পর এগুলো "
             "চ্যাট থেকে অটোমেটিক মুছে যাবে। আরো দেখতে নিচের "
-            "🆕 New Video / 🕰️ Old Video বাটন চাপ দাও।"
+            "নম্বরের বাটনগুলো থেকে পছন্দের range চাপ দাও।"
         ),
     )
     message_ids.append(header.message_id)
@@ -2511,8 +2569,8 @@ async def _run_video_watch_session(
         # (একই delete_at) মুছে যাবে, তারপর হোম মেনু আসবে।
         try:
             buttons_message = await send_watch_buttons(
-                bot, chat_id, next_old_batch=batch_index + 1,
-                total=total, delete_at=delete_at,
+                bot, chat_id, total=total, delete_at=delete_at,
+                page=max(0, int(batch_index)) // RANGES_PER_PAGE,
             )
             message_ids.append(buttons_message.message_id)
         except Exception as exc:
@@ -2760,20 +2818,12 @@ async def show_video_ad_gate(bot, chat_id, prompt_message_id=None,
         return
     batch_rows, _total, batch_size = video_batch_slice(batch_index)
     if not batch_rows:
-        if _total <= batch_size:
-            note = (
-                "🕰️ আর পুরনো ভিডিও নেই — সব ভিডিওই "
-                f"🆕 New Video-তে আছে (মোট {bn_num(_total)}টা)।"
-            )
-        else:
-            note = (
-                "🕰️ পুরনো ভিডিও শেষ হয়ে গেছে। আবার শুরু থেকে "
-                "দেখতে 🆕 New Video চাপ দাও, আর পুরনোগুলো আবার "
-                "দেখতে 🕰️ Old Video চাপ দাও।"
-            )
-        await send_watch_buttons(
-            bot, chat_id, next_old_batch=1, total=_total, note=note
+        note = (
+            "😔 ওই নম্বরে আর ভিডিও নেই — ভিডিও কমে গেছে "
+            f"(মোট {bn_num(_total)}টা)। নিচের বাটন থেকে "
+            "আবার পছন্দ করো।"
         )
+        await send_watch_buttons(bot, chat_id, total=_total, note=note)
         return
     ad_link = next_ad_link()
     if not ad_link:
@@ -2781,10 +2831,10 @@ async def show_video_ad_gate(bot, chat_id, prompt_message_id=None,
             bot, chat_id, prompt_message_id, batch_index=batch_index
         )
         return
-    if batch_index <= 0:
-        batch_label = f"🆕 New Video — সবচেয়ে নতুন {bn_num(len(batch_rows))}টা"
-    else:
-        batch_label = f"🕰️ Old Video — আগের {bn_num(len(batch_rows))}টা"
+    batch_label = (
+        f"🎬 {range_label(batch_index, len(batch_rows))} নম্বর ভিডিও"
+        + (" (সবচেয়ে নতুন)" if batch_index <= 0 else "")
+    )
     # গেটের লেখায় কখনো কাঁচা অ্যাড লিংক থাকবে না। বাটনটা
     # WebApp — সাধারণ URL বাটনে Telegram "Open Link" বক্সে
     # লিংক দেখিয়ে দেয়, WebApp বাটনে সেটা আসে না, সরাসরি
@@ -3363,21 +3413,44 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         )
         return
 
+    if data.startswith("videos:page:"):
+        # Range বাটনের পেজ বদল — অ্যাড গেট নয়, শুধু একই
+        # মেসেজে বাটনের পেজটা বদলে যায়।
+        suffix = data.rsplit(":", 1)[1]
+        if suffix == "current":
+            await query.answer()
+            return
+        try:
+            page = max(0, int(suffix))
+        except ValueError:
+            page = 0
+        total, _views = get_video_stats()
+        await query.answer()
+        try:
+            await query.edit_message_text(
+                watch_buttons_text(total, page=page),
+                reply_markup=watch_buttons_markup(total, page=page),
+            )
+        except Exception:
+            pass
+        return
+
     if (
         data in ("videos:new", "videos:play")
-        or data.startswith(("videos:old:", "list:", "watch:", "play:"))
+        or data.startswith(
+            ("videos:old:", "videos:range:", "list:", "watch:", "play:"))
     ):
-        # New = সবচেয়ে নতুন ব্যাচ (0), Old:<n> = তার আগের
-        # ব্যাচগুলো একে একে। প্রতিবারই নতুন অ্যাড গেট আসবে,
-        # প্লে চেপে অ্যাড খুললেই ৫ সেকেন্ড পর ওই ব্যাচের
-        # ভিডিও এসে পড়বে। পুরনো
-        # প্লে/লিস্ট বাটন New হিসেবে চলবে।
+        # Range বাটন: videos:range:<n> — n=0 মানে ১–২০
+        # (সবচেয়ে নতুন), n=1 মানে ২১–৪০, এভাবে সব ভিডিও।
+        # পুরনো New/Old বাটনও আগের মতোই চলবে। প্রতিবারই
+        # নতুন অ্যাড গেট আসবে, প্লে চেপে অ্যাড খুললেই
+        # ৫ সেকেন্ড পর ওই range-এর ভিডিও এসে পড়বে।
         batch_index = 0
-        if data.startswith("videos:old:"):
+        if data.startswith(("videos:old:", "videos:range:")):
             try:
-                batch_index = max(1, int(data.rsplit(":", 1)[1]))
+                batch_index = max(0, int(data.rsplit(":", 1)[1]))
             except ValueError:
-                batch_index = 1
+                batch_index = 0
         await query.answer("▶️ প্লে করুন হচ্ছে...")
         prompt_message_id = (
             query.message.message_id if query.message else None
