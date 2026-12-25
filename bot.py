@@ -986,7 +986,7 @@ def find_video_by_unique_id(file_unique_id):
     """একই ভিডিও আগেই জমা আছে কি না দেখো। থাকলে (id, title)।"""
     if not file_unique_id:
         return None
-    for row in get_all_videos():
+    for row in _videos_rows_cached():
         if row[5] == file_unique_id:
             return (row[0], row[2])
     return None
@@ -1029,7 +1029,7 @@ def caption_title(caption):
 
 
 def get_video(video_id):
-    for row in get_all_videos():
+    for row in _videos_rows_cached():
         if row[0] == video_id:
             return (row[0], row[1], row[2], row[3])
     return None
@@ -1037,7 +1037,7 @@ def get_video(video_id):
 
 def get_videos_page(page):
     """এক পেজের ভিডিও (নতুনগুলো আগে)। Returns (rows, total)।"""
-    all_rows = get_all_videos()
+    all_rows = _videos_rows_cached()  # কপি ছাড়া, শুধু পেজটা slice
     start = page * PAGE_SIZE
     rows = [
         (row[0], row[2], row[3])
@@ -1575,7 +1575,7 @@ def admins_list_text():
     else:
         lines.append("• (env-এ ADMIN_ID বসানো নেই)")
     lines.append("\nঅতিরিক্ত অ্যাডমিন (প্যানেল থেকে যোগ করা):")
-    extras = extra_admin_ids(force=True)
+    extras = extra_admin_ids()
     if extras:
         lines += [f"• {x}" for x in extras]
     else:
@@ -1857,11 +1857,66 @@ def _spawn(coro):
     task.add_done_callback(_bg_reply_tasks.discard)
     return task
 
-async def _reply_quiet(message, text, reply_markup=None):
+async def _reply_quiet(message, text, reply_markup=None, parse_mode=None):
     try:
-        await message.reply_text(text, reply_markup=reply_markup)
+        await message.reply_text(
+            text, reply_markup=reply_markup, parse_mode=parse_mode)
     except Exception as exc:
         logger.warning("reply failed: %s", exc)
+
+def _reply_bg(message, text, reply_markup=None, parse_mode=None):
+    """জবাব পেছনে পাঠাও — handler সাথে সাথে ফেরে।"""
+    _spawn(_reply_quiet(message, text, reply_markup, parse_mode))
+
+async def _send_quiet(bot, chat_id, text, reply_markup=None):
+    try:
+        await bot.send_message(
+            chat_id=chat_id, text=text, reply_markup=reply_markup)
+    except Exception as exc:
+        logger.warning("send failed: %s", exc)
+
+def _background_handler(func):
+    """কমান্ড/আপলোড handler পেছনে চালাও — পরের কমান্ড
+    এইটার Telegram/DB কাজের লাইনে আটকায় না।"""
+    async def _wrap(update, context):
+        _spawn(func(update, context))
+    return _wrap
+
+# Admin stats/users লেখা cache: ১৫ সেকেন্ডের মধ্যে আবার
+# চাপলে DB না টেনে তৈরি লেখাই ফেরে; মেয়াদ পেরোলে পুরনোটা
+# দেখিয়ে নতুনটা পেছনের থ্রেডে ভরে (stale-while-revalidate)।
+_admin_text_cache = {}
+_admin_text_refreshing = set()
+_admin_text_lock = threading.Lock()
+
+def _cached_admin_text(key, builder, ttl=15):
+    now = time.time()
+    with _admin_text_lock:
+        hit = _admin_text_cache.get(key)
+        if hit and now - hit[0] < ttl:
+            return hit[1]
+        if hit and key not in _admin_text_refreshing:
+            _admin_text_refreshing.add(key)
+            def _refresh():
+                try:
+                    value = builder()
+                    with _admin_text_lock:
+                        _admin_text_cache[key] = (time.time(), value)
+                except Exception as exc:
+                    logger.warning("admin cache %s failed: %s", key, exc)
+                finally:
+                    with _admin_text_lock:
+                        _admin_text_refreshing.discard(key)
+            threading.Thread(target=_refresh, daemon=True).start()
+            return hit[1]
+    value = builder()
+    with _admin_text_lock:
+        _admin_text_cache[key] = (time.time(), value)
+    return value
+
+def _drop_admin_text_cache():
+    with _admin_text_lock:
+        _admin_text_cache.clear()
 
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     track_user(update.effective_user)
@@ -1909,14 +1964,14 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if awaiting and is_admin(user_id) and text not in menu_buttons:
         context.user_data.pop("awaiting", None)
         if text == "বাতিল":
-            await update.message.reply_text(
+            _reply_bg(update.message,
                 "↩️ বাতিল করা হয়েছে।", reply_markup=main_menu(user_id)
             )
             return
         if awaiting == "ad_link":
             if text.startswith("http://") or text.startswith("https://"):
                 _link_id, total = await asyncio.to_thread(add_ad_link, text)
-                await update.message.reply_text(
+                _reply_bg(update.message,
                     "✅ অ্যাড লিংক যোগ হয়েছে!\n\n"
                     f"🔗 {text}\n\n"
                     f"এখন মোট {total}টা অ্যাড লিংক আছে — ভিডিও চালু করার "
@@ -1927,7 +1982,7 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 )
             else:
                 context.user_data["awaiting"] = "ad_link"
-                await update.message.reply_text(
+                _reply_bg(update.message,
                     "❌ এটা ঠিক লিংক মনে হচ্ছে না — লিংকটা https:// দিয়ে "
                     "শুরু হতে হবে। আবার পাঠাও, অথবা বাতিল লিখো।"
                 )
@@ -1938,13 +1993,13 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
             except ValueError:
                 video_id = 0
             if await asyncio.to_thread(get_video, video_id) is None:
-                await update.message.reply_text(
+                _reply_bg(update.message,
                     "❌ এই ভিডিওটা আর নেই।", reply_markup=main_menu(user_id)
                 )
                 return
             new_title = text[:200]
             await asyncio.to_thread(update_video_title, video_id, new_title)
-            await update.message.reply_text(
+            _reply_bg(update.message,
                 f"✅ নাম বদল হয়েছে!\n\n🎬 #{video_id} — {new_title}",
                 reply_markup=main_menu(user_id),
             )
@@ -1955,7 +2010,7 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
             digits = "".join(ch for ch in text if ch.isdigit())
             if not digits:
                 context.user_data["awaiting"] = awaiting
-                await update.message.reply_text(
+                _reply_bg(update.message,
                     "❌ শুধু সংখ্যা লিখে পাঠাও (যেমন: 5), অথবা বাতিল লিখো।"
                 )
                 return
@@ -1963,28 +2018,28 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
             if awaiting == "auto_remove_minutes":
                 value = max(1, min(60, value))
                 await asyncio.to_thread(set_setting, "auto_remove_seconds", str(value * 60))
-                await update.message.reply_text(
+                _reply_bg(update.message,
                     f"✅ অটো-ডিলিট সময় এখন {value} মিনিট।",
                     reply_markup=main_menu(user_id),
                 )
             elif awaiting == "video_batch_size":
                 value = max(10, min(100, value))
                 await asyncio.to_thread(set_setting, "video_batch_size", str(value))
-                await update.message.reply_text(
+                _reply_bg(update.message,
                     f"✅ এখন New/Old এক চাপে {value}টা করে ভিডিও আসবে।",
                     reply_markup=main_menu(user_id),
                 )
             else:
                 value = max(0, min(60, value))
                 await asyncio.to_thread(set_setting, "ad_delay_seconds", str(value))
-                await update.message.reply_text(
+                _reply_bg(update.message,
                     f"✅ অ্যাডের পর ভিডিও এখন {value} সেকেন্ডে আসবে।",
                     reply_markup=main_menu(user_id),
                 )
             return
         if awaiting == "add_admin_id":
             if not is_admin(user_id):
-                await update.message.reply_text(
+                _reply_bg(update.message,
                     "❌ শুধু মূল অ্যাডমিন নতুন অ্যাডমিন যোগ করতে পারবে।",
                     reply_markup=main_menu(user_id),
                 )
@@ -1993,23 +2048,23 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
             ok, msg = await asyncio.to_thread(add_extra_admin, digits)
             if not ok and "numeric" in msg:
                 context.user_data["awaiting"] = "add_admin_id"
-                await update.message.reply_text(
+                _reply_bg(update.message,
                     msg + "\nআবার ID লিখে পাঠাও, অথবা বাতিল লিখো।"
                 )
                 return
             text2, markup = await asyncio.to_thread(admins_text_markup)
-            await update.message.reply_text(
+            _reply_bg(update.message,
                 msg + "\n\n" + text2, reply_markup=markup
             )
             return
         if awaiting == "broadcast":
             if not await asyncio.to_thread(get_all_user_ids):
-                await update.message.reply_text(
+                _reply_bg(update.message,
                     "❌ এখনো কোনো ইউজার নেই — কেউ বট ব্যবহার করেনি।",
                     reply_markup=main_menu(user_id),
                 )
                 return
-            await update.message.reply_text(
+            _reply_bg(update.message,
                 "📣 Broadcast শুরু হয়েছে, পেছনে পাঠানো হচ্ছে। "
                 "শেষ হলে জানিয়ে দেব, বট ব্যবহার করতে পারো।",
                 reply_markup=main_menu(user_id),
@@ -2038,9 +2093,9 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
     if text == "⚙️ অ্যাডমিন প্যানেল":
         if is_admin(user_id):
-            await show_admin_panel(update.message.reply_text)
+            _spawn(show_admin_panel(update.message.reply_text))
         else:
-            await update.message.reply_text(
+            _reply_bg(update.message,
                 "❌ শুধু অ্যাডমিন এই অপশন ব্যবহার করতে পারবে।",
                 reply_markup=main_menu(user_id),
             )
@@ -3218,7 +3273,7 @@ async def handle_video_upload(update: Update, context: ContextTypes.DEFAULT_TYPE
     if not is_admin(user_id):
         if in_group:
             return  # গ্রুপে অন্যের ভিডিও — চুপ থাকো, জমাও কোরো না
-        await message.reply_text(
+        _reply_bg(message,
             "🙏 দুঃখিত, শুধু অ্যাডমিনই এই বটে ভিডিও আপলোড করতে পারে।\n"
             "তুমি \"🎬 ভিডিও দেখুন\" → ▶️ প্লে করুন চাপ দিয়ে ভিডিও দেখতে পারো, আর ভিডিওর "
             "লিংক পাঠালে ডাউনলোড করে দেব।",
@@ -3237,15 +3292,15 @@ async def handle_video_upload(update: Update, context: ContextTypes.DEFAULT_TYPE
         getattr(message, "forward_origin", None) is not None
         or getattr(message, "forward_date", None) is not None
     )
-    existing = find_video_by_unique_id(file_unique_id)
+    existing = await asyncio.to_thread(find_video_by_unique_id, file_unique_id)
     if existing is not None:
         old_id, old_title = existing
         if in_group:
-            await message.reply_text(
+            _reply_bg(message,
                 f"ℹ️ এই ভিডিওটা আগেই লিস্টে আছে: #{old_id} — {old_title}"
             )
         else:
-            await message.reply_text(
+            _reply_bg(message,
                 "ℹ️ এই ভিডিওটা আগেই লিস্টে আছে, আবার যোগ করা হয়নি।\n\n"
                 f"🔢 নম্বর: #{old_id}\n"
                 f"🎬 নাম: {old_title}",
@@ -3261,7 +3316,8 @@ async def handle_video_upload(update: Update, context: ContextTypes.DEFAULT_TYPE
         if title.startswith("/"):
             title = ""
         title = title[:200]
-    video_id, title = add_video(file_id, title, file_unique_id)
+    video_id, title = await asyncio.to_thread(add_video, file_id, title, file_unique_id)
+    _drop_admin_text_cache()
     # সত্যিকারের নতুন ভিডিও — সব ইউজারকে নোটিফিকেশন সাজাও।
     # ডুপ্লিকেট হলে উপরে আগেই return হয়ে যায়, তাই এখানে
     # শুধু নতুন ভিডিওই আসে। পরপর অনেক দিলে একটাই যাবে।
@@ -3272,12 +3328,12 @@ async def handle_video_upload(update: Update, context: ContextTypes.DEFAULT_TYPE
         if notify_scheduled else ""
     )
     if in_group:
-        await message.reply_text(
+        _reply_bg(message,
             f"✅ ভিডিও অটো আপলোড হয়ে গেছে: #{video_id} — {title}"
             + notify_note
         )
     elif forwarded:
-        await message.reply_text(
+        _reply_bg(message,
             f"✅ অটো আপলোড হয়ে গেছে!\n\n"
             f"🔢 নম্বর: #{video_id}\n"
             f"🎬 নাম: {title}\n\n"
@@ -3287,7 +3343,7 @@ async def handle_video_upload(update: Update, context: ContextTypes.DEFAULT_TYPE
             reply_markup=main_menu(user_id),
         )
     else:
-        await message.reply_text(
+        _reply_bg(message,
             f"✅ ভিডিও জমা হয়েছে!\n\n"
             f"🔢 নম্বর: #{video_id}\n"
             f"🎬 নাম: {title}\n\n"
@@ -3300,7 +3356,7 @@ async def handle_video_upload(update: Update, context: ContextTypes.DEFAULT_TYPE
 
 # ---------------- অ্যাডমিন প্যানেল ----------------
 
-def stats_text():
+def _build_stats_text():
     total_videos, total_views = get_video_stats()
     return (
         f"📊 {BOT_NAME} — Stats\n\n"
@@ -3313,7 +3369,11 @@ def stats_text():
     )
 
 
-def users_text():
+def stats_text():
+    return _cached_admin_text("stats", _build_stats_text)
+
+
+def _build_users_text():
     total = get_user_count()
     if total == 0:
         return "❌ এখনো কোনো ইউজার নেই — কেউ বট ব্যবহার করেনি।"
@@ -3322,6 +3382,10 @@ def users_text():
         name = f"@{username}" if username else (first_name or "")
         lines.append(f"<code>{user_id}</code> {esc(name)}")
     return "\n".join(lines)
+
+
+def users_text():
+    return _cached_admin_text("users", _build_users_text)
 
 
 def admin_videos_text_markup(page=0):
@@ -3403,7 +3467,7 @@ def admins_text_markup():
     buttons = [
         [InlineKeyboardButton("➕ নতুন অ্যাডমিন যোগ করুন", callback_data="admin:addadmin")],
     ]
-    for uid in extra_admin_ids(force=True):
+    for uid in extra_admin_ids():
         buttons.append([InlineKeyboardButton(
             f"🗑 বাদ দিন: {uid}", callback_data=f"admin:deladmin:{uid}"
         )])
@@ -3560,10 +3624,11 @@ async def delete_last_broadcast(bot):
         return 0, 0
     deleted = 0
     failed = 0
-    sem = asyncio.Semaphore(10)
+    sem = _get_delete_semaphore()
 
     async def _del(chat_id, message_id):
         nonlocal deleted, failed
+        await _yield_to_interactive()
         async with sem:
             try:
                 await bot.delete_message(chat_id=chat_id, message_id=message_id)
@@ -3617,10 +3682,13 @@ def build_backup_text():
 
 
 async def send_backup(bot, chat_id):
+    # ১০০০+ ভিডিওর JSON বানানো event loop-এ নয় — থ্রেডে।
     total_videos, _views = get_video_stats()
-    tmp_path = os.path.join(tempfile.gettempdir(), "video_watch_backup.txt")
-    with open(tmp_path, "w", encoding="utf-8") as f:
-        f.write(build_backup_text())
+    backup_text = await asyncio.to_thread(build_backup_text)
+    fd, tmp_path = tempfile.mkstemp(
+        prefix="video_watch_backup_", suffix=".txt")
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        f.write(backup_text)
     try:
         with open(tmp_path, "rb") as doc:
             await bot.send_document(
@@ -3721,6 +3789,8 @@ async def _gate_in_background(bot, chat_id, prompt_message_id, batch_index):
 
 
 async def _page_edit_in_background(query, total, page):
+    if total is None:
+        total, _views = await asyncio.to_thread(get_video_stats)
     key = (query.message.chat_id if query.message else 0, int(page))
     if key in _page_edit_inflight:
         return
@@ -3749,9 +3819,9 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         prompt_message_id = (
             query.message.message_id if query.message else None
         )
-        await start_video_watch_session(
+        _spawn(start_video_watch_session(
             context.bot, chat_id, prompt_message_id
-        )
+        ))
         return
 
     if data.startswith("videos:page:"):
@@ -3759,15 +3829,14 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         # মেসেজে বাটনের পেজটা বদলে যায়।
         suffix = data.rsplit(":", 1)[1]
         if suffix == "current":
-            await query.answer()
+            asyncio.create_task(_answer_query_quiet(query))
             return
         try:
             page = max(0, int(suffix))
         except ValueError:
             page = 0
-        total, _views = get_video_stats()
         asyncio.create_task(_answer_query_quiet(query))
-        asyncio.create_task(_page_edit_in_background(query, total, page))
+        asyncio.create_task(_page_edit_in_background(query, None, page))
         return
 
     if (
@@ -3800,21 +3869,59 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     # এরপরের সবকিছু শুধু অ্যাডমিনের জন্য।
     if not is_admin(query.from_user.id):
-        await query.answer("❌ শুধু অ্যাডমিনের জন্য।", show_alert=True)
+        asyncio.create_task(_answer_query_quiet(
+            query, "❌ শুধু অ্যাডমিনের জন্য।"))
         return
 
+    # Admin panel-এর সব বাটন: answer সাথে সাথে, আসল কাজ
+    # (DB পড়া/লেখা, Telegram edit/send, backup) পেছনে —
+    # handler কোনো tab-এই আটকায় না। Awaiting অবস্থা আগেই
+    # বসানো হয় যাতে পরের লেখা ঠিক জায়গায় যায়।
+    _awaiting_by_action = {
+        "admin:addadmin": "add_admin_id",
+        "admin:autodelete": "auto_remove_minutes",
+        "admin:addelay": "ad_delay_seconds",
+        "admin:batchsize": "video_batch_size",
+        "admin:addad": "ad_link",
+        "admin:broadcast": "broadcast",
+    }
+    if data in _awaiting_by_action:
+        context.user_data["awaiting"] = _awaiting_by_action[data]
+    elif data.startswith("edittitle:"):
+        try:
+            context.user_data["awaiting"] = (
+                f"edit_title:{int(data.split(':', 1)[1])}")
+        except ValueError:
+            pass
+    asyncio.create_task(_answer_query_quiet(query))
+    _spawn(_admin_callback_bg(update, context, data, chat_id))
+    return
+
+
+async def _admin_callback_bg(update, context, data, chat_id):
+    """Admin callback-এর আসল কাজ পেছনে — DB কাজ থ্রেডে,
+    Telegram edit/send এখানে await হলেও handler আটকায় না।"""
+    query = update.callback_query
+    try:
+        await _admin_callback_work(update, context, data, chat_id)
+    except Exception as exc:
+        logger.warning("admin callback %s failed: %s", data, exc)
+
+
+async def _admin_callback_work(update, context, data, chat_id):
+    query = update.callback_query
     if data.startswith("edittitle:"):
         try:
             video_id = int(data.split(":", 1)[1])
         except ValueError:
-            await query.answer("❌ ভিডিওটা পাওয়া যায়নি।", show_alert=True)
+            await _send_quiet(context.bot, chat_id, "❌ ভিডিওটা পাওয়া যায়নি।")
             return
-        row = get_video(video_id)
+        row = await asyncio.to_thread(get_video, video_id)
         if row is None:
-            await query.answer("❌ এই ভিডিওটা আর নেই।", show_alert=True)
+            context.user_data.pop("awaiting", None)
+            await _send_quiet(context.bot, chat_id, "❌ এই ভিডিওটা আর নেই।")
             return
         context.user_data["awaiting"] = f"edit_title:{video_id}"
-        await query.answer()
         await context.bot.send_message(
             chat_id=chat_id,
             text=(
@@ -3828,15 +3935,14 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         try:
             video_id = int(data.split(":", 1)[1])
         except ValueError:
-            await query.answer("❌ ভিডিওটা পাওয়া যায়নি।", show_alert=True)
+            await _send_quiet(context.bot, chat_id, "❌ ভিডিওটা পাওয়া যায়নি।")
             return
-        row = get_video(video_id)
+        row = await asyncio.to_thread(get_video, video_id)
         if row is None:
-            await query.answer("❌ এই ভিডিওটা আগেই ডিলিট করা হয়েছে।", show_alert=True)
+            await _send_quiet(context.bot, chat_id, "❌ এই ভিডিওটা আগেই ডিলিট করা হয়েছে।")
             return
         title = row[2]
         if data.startswith("del:"):
-            await query.answer()
             markup = InlineKeyboardMarkup(
                 [
                     [
@@ -3854,9 +3960,10 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 reply_markup=markup,
             )
             return
-        delete_video(video_id)
-        await query.answer("🗑 ভিডিও ডিলিট হয়েছে।")
-        text, markup = admin_videos_text_markup(0)
+        await asyncio.to_thread(delete_video, video_id)
+        _drop_admin_text_cache()
+        pass  # answer আগেই গেছে, edit-এই খবর থাকে
+        text, markup = await asyncio.to_thread(admin_videos_text_markup, 0)
         await query.edit_message_text(
             f"🗑 ডিলিট হয়েছে: #{video_id} — {title}\n\n{text}",
             reply_markup=markup,
@@ -3867,18 +3974,17 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         try:
             link_id = int(data.split(":", 1)[1])
         except ValueError:
-            await query.answer("❌ লিংকটা পাওয়া যায়নি।", show_alert=True)
+            await _send_quiet(context.bot, chat_id, "❌ লিংকটা পাওয়া যায়নি।")
             return
         url = ""
-        for existing_id, existing_url in get_ad_links():
+        for existing_id, existing_url in await asyncio.to_thread(get_ad_links):
             if existing_id == link_id:
                 url = existing_url
                 break
         if not url:
-            await query.answer("❌ এই লিংকটা আগেই ডিলিট করা হয়েছে।", show_alert=True)
+            await _send_quiet(context.bot, chat_id, "❌ এই লিংকটা আগেই ডিলিট করা হয়েছে।")
             return
         if data.startswith("delad:"):
-            await query.answer()
             markup = InlineKeyboardMarkup(
                 [
                     [
@@ -3897,9 +4003,9 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 reply_markup=markup,
             )
             return
-        delete_ad_link(link_id)
-        await query.answer("🗑 অ্যাড লিংক ডিলিট হয়েছে।")
-        text, markup = ad_links_text_markup()
+        await asyncio.to_thread(delete_ad_link, link_id)
+        pass  # answer আগেই গেছে
+        text, markup = await asyncio.to_thread(ad_links_text_markup)
         await query.edit_message_text(
             f"🗑 ডিলিট হয়েছে: {url}\n\n{text}", reply_markup=markup
         )
@@ -3907,7 +4013,6 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     if data.startswith("admin:"):
         action = data.split(":", 1)[1]
-        await query.answer()
         if action == "panel":
             await query.edit_message_text(
                 "⚙️ অ্যাডমিন প্যানেল", reply_markup=admin_panel_markup()
@@ -3920,7 +4025,7 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
                     reply_markup=admin_panel_markup(),
                 )
             else:
-                text, markup = admins_text_markup()
+                text, markup = await asyncio.to_thread(admins_text_markup)
                 await query.edit_message_text(text, reply_markup=markup)
         elif action == "addadmin":
             if not is_admin(query.from_user.id):
@@ -3945,14 +4050,14 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
                     reply_markup=admin_panel_markup(),
                 )
             else:
-                _ok, msg = remove_extra_admin(action.split(":", 1)[1])
-                text, markup = admins_text_markup()
+                _ok, msg = await asyncio.to_thread(remove_extra_admin, action.split(":", 1)[1])
+                text, markup = await asyncio.to_thread(admins_text_markup)
                 await query.edit_message_text(
                     msg + "\n\n" + text, reply_markup=markup
                 )
         elif action == "notifytoggle":
             enabled = not new_video_notify_enabled()
-            set_new_video_notify(enabled)
+            await asyncio.to_thread(set_new_video_notify, enabled)
             state = "চালু ✅" if enabled else "বন্ধ ❌"
             await query.edit_message_text(
                 "⚙️ অ্যাডমিন প্যানেল\n\n"
@@ -3996,7 +4101,7 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 ),
             )
         elif action == "stats":
-            await query.edit_message_text(stats_text())
+            await query.edit_message_text(await asyncio.to_thread(stats_text))
         elif action.startswith("videos"):
             page = 0
             parts = action.split(":")
@@ -4005,16 +4110,16 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
                     page = max(0, int(parts[1]))
                 except ValueError:
                     page = 0
-            text, markup = admin_videos_text_markup(page)
+            text, markup = await asyncio.to_thread(admin_videos_text_markup, page)
             await query.edit_message_text(text, reply_markup=markup)
         elif action == "users":
-            await query.edit_message_text(users_text(), parse_mode="HTML")
+            await query.edit_message_text(await asyncio.to_thread(users_text), parse_mode="HTML")
         elif action == "adlinks":
-            text, markup = ad_links_text_markup()
+            text, markup = await asyncio.to_thread(ad_links_text_markup)
             await query.edit_message_text(text, reply_markup=markup)
         elif action == "addad":
             context.user_data["awaiting"] = "ad_link"
-            total = len(get_ad_links())
+            total = len(await asyncio.to_thread(get_ad_links))
             await context.bot.send_message(
                 chat_id=chat_id,
                 text=(
@@ -4061,33 +4166,32 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await query.edit_message_text(admin_help_text())
         return
 
-    await query.answer()
 
 
 # ---------------- Admin commands ----------------
 
 async def cmd_stats(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not is_admin(update.message.from_user.id):
-        await update.message.reply_text("❌ শুধু অ্যাডমিন এই কমান্ড ব্যবহার করতে পারবে।")
+        _reply_bg(update.message,"❌ শুধু অ্যাডমিন এই কমান্ড ব্যবহার করতে পারবে।")
         return
-    await update.message.reply_text(stats_text())
+    _reply_bg(update.message,stats_text())
 
 
 async def cmd_broadcast(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not is_admin(update.message.from_user.id):
-        await update.message.reply_text("❌ শুধু অ্যাডমিন এই কমান্ড ব্যবহার করতে পারবে।")
+        _reply_bg(update.message,"❌ শুধু অ্যাডমিন এই কমান্ড ব্যবহার করতে পারবে।")
         return
     text = " ".join(context.args).strip()
     if not text:
-        await update.message.reply_text(
+        _reply_bg(update.message,
             "ব্যবহার: /broadcast <মেসেজ>\nযেমন: /broadcast সবাইকে জানানো যাচ্ছে, বটে নতুন আপডেট এসেছে!"
         )
         return
-    user_ids = get_all_user_ids()
+    user_ids = await asyncio.to_thread(get_all_user_ids)
     if not user_ids:
-        await update.message.reply_text("❌ এখনো কোনো ইউজার নেই — কেউ বট ব্যবহার করেনি।")
+        _reply_bg(update.message,"❌ এখনো কোনো ইউজার নেই — কেউ বট ব্যবহার করেনি।")
         return
-    await update.message.reply_text(
+    _reply_bg(update.message,
         f"📣 Broadcast শুরু হয়েছে ({len(user_ids)} জন), পেছনে পাঠানো হচ্ছে। শেষ হলে জানাব।"
     )
     admin_chat = update.message.chat_id
@@ -4107,30 +4211,33 @@ async def cmd_broadcast(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 async def cmd_users(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not is_admin(update.message.from_user.id):
-        await update.message.reply_text("❌ শুধু অ্যাডমিন এই কমান্ড ব্যবহার করতে পারবে।")
+        _reply_bg(update.message,"❌ শুধু অ্যাডমিন এই কমান্ড ব্যবহার করতে পারবে।")
         return
     total = get_user_count()
     if total == 0:
-        await update.message.reply_text("❌ এখনো কোনো ইউজার নেই — কেউ বট ব্যবহার করেনি।")
+        _reply_bg(update.message,"❌ এখনো কোনো ইউজার নেই — কেউ বট ব্যবহার করেনি।")
         return
     lines = [f"👥 মোট ইউজার: {total}\n", "সাম্প্রতিক ইউজার:"]
     for user_id, username, first_name in get_recent_users(20):
         name = f"@{username}" if username else (first_name or "")
         lines.append(f"<code>{user_id}</code> {esc(name)}")
-    await update.message.reply_text("\n".join(lines), parse_mode="HTML")
+    _reply_bg(update.message,"\n".join(lines), parse_mode="HTML")
 
 
 async def cmd_exportusers(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not is_admin(update.message.from_user.id):
-        await update.message.reply_text("❌ শুধু অ্যাডমিন এই কমান্ড ব্যবহার করতে পারবে।")
+        _reply_bg(update.message,"❌ শুধু অ্যাডমিন এই কমান্ড ব্যবহার করতে পারবে।")
         return
-    user_ids = get_all_user_ids()
+    user_ids = await asyncio.to_thread(get_all_user_ids)
     if not user_ids:
-        await update.message.reply_text("❌ এখনো কোনো ইউজার নেই — এক্সপোর্ট করার মতো কিছু নেই।")
+        _reply_bg(update.message,"❌ এখনো কোনো ইউজার নেই — এক্সপোর্ট করার মতো কিছু নেই।")
         return
-    tmp_path = os.path.join(tempfile.gettempdir(), "video_bot_users.txt")
-    with open(tmp_path, "w", encoding="utf-8") as f:
-        f.write("\n".join(str(uid) for uid in user_ids))
+    fd, tmp_path = tempfile.mkstemp(
+        prefix="video_bot_users_", suffix=".txt")
+    export_text = await asyncio.to_thread(
+        lambda: "\n".join(str(uid) for uid in user_ids))
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        f.write(export_text)
     try:
         with open(tmp_path, "rb") as doc:
             await update.message.reply_document(
@@ -4147,7 +4254,7 @@ async def cmd_exportusers(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 async def cmd_importusers(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not is_admin(update.message.from_user.id):
-        await update.message.reply_text("❌ শুধু অ্যাডমিন এই কমান্ড ব্যবহার করতে পারবে।")
+        _reply_bg(update.message,"❌ শুধু অ্যাডমিন এই কমান্ড ব্যবহার করতে পারবে।")
         return
     doc = None
     reply = update.message.reply_to_message
@@ -4156,7 +4263,7 @@ async def cmd_importusers(update: Update, context: ContextTypes.DEFAULT_TYPE):
     elif update.message.document is not None:
         doc = update.message.document
     if doc is None:
-        await update.message.reply_text(
+        _reply_bg(update.message,
             "ব্যবহার: ইউজার লিস্টের .txt ফাইলটায় রিপ্লাই দিয়ে /importusers লিখো, "
             "অথবা ফাইলটা পাঠানোর সময় ক্যাপশনে /importusers লিখো।"
         )
@@ -4167,12 +4274,15 @@ async def cmd_importusers(update: Update, context: ContextTypes.DEFAULT_TYPE):
     try:
         tg_file = await doc.get_file()
         await tg_file.download_to_drive(tmp_path)
-        ids = []
-        with open(tmp_path, "r", encoding="utf-8", errors="ignore") as f:
-            for line in f:
-                line = line.strip()
-                if line.isdigit():
-                    ids.append(int(line))
+        def _read_ids():
+            found = []
+            with open(tmp_path, "r", encoding="utf-8", errors="ignore") as f:
+                for line in f:
+                    line = line.strip()
+                    if line.isdigit():
+                        found.append(int(line))
+            return found
+        ids = await asyncio.to_thread(_read_ids)
         def _do_import():
             conn = db_connect()
             try:
@@ -4192,17 +4302,17 @@ async def cmd_importusers(update: Update, context: ContextTypes.DEFAULT_TYPE):
             finally:
                 conn.close()
 
-        await update.message.reply_text(
+        _reply_bg(update.message,
             f"⏳ {len(ids)} জন ইউজার ইম্পোর্ট হচ্ছে, একটু অপেক্ষা করো..."
         )
         imported = await asyncio.to_thread(_do_import)
-        await update.message.reply_text(
+        _reply_bg(update.message,
             f"✅ {imported} জন নতুন ইউজার যোগ হয়েছে।\n"
-            f"👥 মোট ইউজার এখন: {get_user_count()}"
+            f"👥 মোট ইউজার এখন: {await asyncio.to_thread(get_user_count)}"
         )
     except Exception as exc:
         logger.warning("importusers failed: %s", exc)
-        await update.message.reply_text(
+        _reply_bg(update.message,
             "❌ ফাইলটা পড়া যায়নি — .txt ফাইল ঠিক আছে কি না দেখো।"
         )
     finally:
@@ -4215,7 +4325,7 @@ async def cmd_importusers(update: Update, context: ContextTypes.DEFAULT_TYPE):
 async def _admin_only(update):
     if is_admin(update.message.from_user.id):
         return True
-    await update.message.reply_text("❌ শুধু অ্যাডমিন এই কমান্ড ব্যবহার করতে পারবে।")
+    _reply_bg(update.message,"❌ শুধু অ্যাডমিন এই কমান্ড ব্যবহার করতে পারবে।")
     return False
 
 
@@ -4230,28 +4340,28 @@ async def cmd_setad(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
     arg = " ".join(context.args).strip()
     if not arg:
-        text, markup = ad_links_text_markup()
-        await update.message.reply_text(
+        text, markup = await asyncio.to_thread(ad_links_text_markup)
+        _reply_bg(update.message,
             text
             + "\n\nশর্টকাট: /setad <লিংক> লিখলেও নতুন লিংক যোগ হয়ে যাবে।",
             reply_markup=markup,
         )
         return
     if arg.lower() in ("off", "বন্ধ", "none", "remove"):
-        clear_ad_links()
-        await update.message.reply_text(
+        await asyncio.to_thread(clear_ad_links)
+        _reply_bg(update.message,
             "✅ সব অ্যাড লিংক মুছে ফেলা হয়েছে। এখন ভিডিও সরাসরি খুলে যাবে।"
         )
         return
     if not (arg.startswith("http://") or arg.startswith("https://")):
-        await update.message.reply_text(
+        _reply_bg(update.message,
             "❌ এটা ঠিক লিংক মনে হচ্ছে না।\n"
             "লিংকটা https:// দিয়ে শুরু হতে হবে।\n"
             "যেমন: /setad https://example.com/..."
         )
         return
-    _link_id, total = add_ad_link(arg)
-    await update.message.reply_text(
+    _link_id, total = await asyncio.to_thread(add_ad_link, arg)
+    _reply_bg(update.message,
         "✅ অ্যাড লিংক যোগ হয়েছে!\n\n"
         f"🔗 {arg}\n\n"
         f"এখন মোট {total}টা অ্যাড লিংক আছে — ঘুরিয়ে ঘুরিয়ে দেখাবে।"
@@ -4261,8 +4371,8 @@ async def cmd_setad(update: Update, context: ContextTypes.DEFAULT_TYPE):
 async def cmd_videos(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not await _admin_only(update):
         return
-    text, markup = admin_videos_text_markup(0)
-    await update.message.reply_text(text, reply_markup=markup)
+    text, markup = await asyncio.to_thread(admin_videos_text_markup, 0)
+    _reply_bg(update.message,text, reply_markup=markup)
 
 
 async def cmd_backup(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -4281,7 +4391,7 @@ async def cmd_importvideos(update: Update, context: ContextTypes.DEFAULT_TYPE):
     elif update.message.document is not None:
         doc = update.message.document
     if doc is None:
-        await update.message.reply_text(
+        _reply_bg(update.message,
             "ব্যবহার: ব্যাকআপ .txt ফাইলটায় রিপ্লাই দিয়ে /importvideos লিখো, "
             "অথবা ফাইলটা পাঠানোর সময় ক্যাপশনে /importvideos লিখো।"
         )
@@ -4292,26 +4402,29 @@ async def cmd_importvideos(update: Update, context: ContextTypes.DEFAULT_TYPE):
     try:
         tg_file = await doc.get_file()
         await tg_file.download_to_drive(tmp_path)
-        with open(tmp_path, "r", encoding="utf-8", errors="ignore") as f:
-            content = f.read()
+        def _read_file():
+            with open(tmp_path, "r", encoding="utf-8", errors="ignore") as f:
+                return f.read()
+        content = await asyncio.to_thread(_read_file)
         # ব্যাকআপ ফাইলের উপরের # লাইনগুলো বাদ দিয়ে JSON অংশটা নাও।
         json_text = "\n".join(
             line for line in content.splitlines()
             if not line.lstrip().startswith("#")
         ).strip()
         data = json.loads(json_text)
-        added, skipped = import_backup_data(data)
+        added, skipped = await asyncio.to_thread(import_backup_data, data)
+        _drop_admin_text_cache()
         total_videos, _views = get_video_stats()
-        await update.message.reply_text(
+        _reply_bg(update.message,
             f"✅ ব্যাকআপ ফিরিয়ে আনা হয়েছে।\n"
             f"🎬 নতুন যোগ হয়েছে: {added}টা ভিডিও "
             f"(আগে থেকেই ছিল বলে বাদ: {skipped}টা)\n"
             f"🎬 মোট ভিডিও এখন: {total_videos}\n"
-            f"🔗 মোট অ্যাড লিংক এখন: {len(get_ad_links())}টা"
+            f"🔗 মোট অ্যাড লিংক এখন: {len(await asyncio.to_thread(get_ad_links))}টা"
         )
     except Exception as exc:
         logger.warning("importvideos failed: %s", exc)
-        await update.message.reply_text(
+        _reply_bg(update.message,
             "❌ ফাইলটা পড়া যায়নি — এটা কি 💾 Backup থেকে নেওয়া "
             "video_watch_backup.txt ফাইলটাই তো?"
         )
@@ -4371,23 +4484,23 @@ def main():
         return _wrap
 
     application.add_handler(CommandHandler("start", _timed("start", start)))
-    application.add_handler(CommandHandler("stats", cmd_stats))
-    application.add_handler(CommandHandler("broadcast", cmd_broadcast))
-    application.add_handler(CommandHandler("users", cmd_users))
-    application.add_handler(CommandHandler("exportusers", cmd_exportusers))
-    application.add_handler(CommandHandler("importusers", cmd_importusers))
+    application.add_handler(CommandHandler("stats", _background_handler(cmd_stats)))
+    application.add_handler(CommandHandler("broadcast", _background_handler(cmd_broadcast)))
+    application.add_handler(CommandHandler("users", _background_handler(cmd_users)))
+    application.add_handler(CommandHandler("exportusers", _background_handler(cmd_exportusers)))
+    application.add_handler(CommandHandler("importusers", _background_handler(cmd_importusers)))
     # ভিডিও দেখার ফিচার + অ্যাডমিন প্যানেল
-    application.add_handler(CommandHandler("admin", cmd_admin))
-    application.add_handler(CommandHandler("setad", cmd_setad))
-    application.add_handler(CommandHandler("videos", cmd_videos))
-    application.add_handler(CommandHandler("backup", cmd_backup))
-    application.add_handler(CommandHandler("importvideos", cmd_importvideos))
+    application.add_handler(CommandHandler("admin", _background_handler(cmd_admin)))
+    application.add_handler(CommandHandler("setad", _background_handler(cmd_setad)))
+    application.add_handler(CommandHandler("videos", _background_handler(cmd_videos)))
+    application.add_handler(CommandHandler("backup", _background_handler(cmd_backup)))
+    application.add_handler(CommandHandler("importvideos", _background_handler(cmd_importvideos)))
     application.add_handler(CallbackQueryHandler(_timed("callback", handle_callback)))
     # অ্যাডমিনের ভিডিও আপলোড (সরাসরি ভিডিও বা ফাইল হিসেবে পাঠানো ভিডিও)।
     application.add_handler(
         MessageHandler(
             (filters.VIDEO | filters.Document.VIDEO) & ~filters.COMMAND,
-            handle_video_upload,
+            _background_handler(handle_video_upload),
         )
     )
     # ক্যাপশনে /importvideos বা /importusers লিখে পাঠানো ব্যাকআপ ফাইল।
@@ -4395,7 +4508,7 @@ def main():
         MessageHandler(
             filters.Document.ALL
             & filters.CaptionRegex(r"^/import(videos|users)"),
-            handle_import_document,
+            _background_handler(handle_import_document),
         )
     )
     application.add_handler(MessageHandler(filters.PHOTO, handle_photo))
