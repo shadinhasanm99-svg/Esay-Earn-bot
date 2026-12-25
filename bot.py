@@ -207,6 +207,43 @@ _watch_sessions = {}
 _watch_buttons_messages = {}
 _buttons_with_expiry = set()  # ব্যাচের মেয়াদে মোছা বাটন মেসেজ
 _watch_start_lock = asyncio.Lock()
+# ---- স্কেল রাউন্ড-২ (২০২৬-১২-২৬): ইন্টার‌্যাক্টিভ কাজ আগে ----
+# Callback handler gate পাঠানো পর্যন্ত আটকে থাকত, আর ব্যাচ
+# মেয়াদ শেষের ডিলিট/ব্রডকাস্ট একই Telegram লাইনে gate/album-এর
+# সাথে প্রতিযোগিতা করত। এখন gate পেছনে যায়, ডিলিট/ব্রডকাস্ট
+# ইন্টার‌্যাক্টিভ কাজ থাকলে একটু সরে দাঁড়ায় (সর্বোচ্চ ২ সেকেন্ড,
+# তারপর নিজেই এগোয় — অনাহার নয়)।
+_gate_inflight = set()          # (chat_id, batch_index) gate পাঠানো চলছে
+_page_edit_inflight = set()     # (chat_id, page)
+_interactive_active = 0         # gate/album পাঠানো চলছে এমন সংখ্যা
+_delete_semaphore = None        # সব ডিলিট মিলিয়ে একটাই সীমা
+_broadcast_semaphore = None     # broadcast+নোটিফিকেশন মিলিয়ে একটাই
+_user_send_semaphores = {}      # chat_id -> একবারে এক ব্যাচ পাঠানো
+_keyboard_cache = {}
+_views_flush_lock = threading.Lock()
+_views_flushing = False
+
+
+def _get_delete_semaphore():
+    global _delete_semaphore
+    if _delete_semaphore is None:
+        _delete_semaphore = asyncio.Semaphore(6)
+    return _delete_semaphore
+
+
+def _get_broadcast_semaphore():
+    global _broadcast_semaphore
+    if _broadcast_semaphore is None:
+        _broadcast_semaphore = asyncio.Semaphore(4)
+    return _broadcast_semaphore
+
+
+async def _yield_to_interactive(max_wait=2.0):
+    waited = 0.0
+    while _interactive_active > 0 and waited < max_wait:
+        await asyncio.sleep(0.05)
+        waited += 0.05
+
 # ▶️ প্লে করুন এখন WebApp বাটন (২০২৬-১২-১২): সাধারণ URL
 # বাটনে চাপ দিলে Telegram "Open Link" বক্সে কাঁচা অ্যাড লিংক
 # দেখিয়ে দেয় — শাদিন সেটা চায় না। WebApp বাটনে সেই বক্স
@@ -1000,9 +1037,8 @@ def get_videos_page(page):
     return rows, len(all_rows)
 
 
-def get_all_videos():
-    """সব ভিডিও (নতুনগুলো আগে) — মেমরি ক্যাশ থেকে, বদল হলে তবেই
-    আবার ডেটাবেস থেকে পড়ে। প্রতিটা প্লে/মেনু চাপে Turso ঘুরতে হয় না।"""
+def _videos_rows_cached():
+    """ক্যাশের তালিকাটাই (কপি ছাড়া) — শুধু পড়ার জন্য।"""
     global _videos_cache
     if _videos_cache is None:
         conn = db_connect()
@@ -1017,7 +1053,11 @@ def get_all_videos():
             ]
         finally:
             conn.close()
-    return list(_videos_cache)
+    return _videos_cache
+
+
+def get_all_videos():
+    return list(_videos_rows_cached())
 
 
 def update_video_title(video_id, title):
@@ -1074,12 +1114,21 @@ def increment_views_many(video_ids):
     _bump_cached_views(ids)
     _pending_view_ids.extend(ids)
     if len(_pending_view_ids) >= 200:
+        # একটাই flush থ্রেড — জমা বাড়লেই নতুন থ্রেড নয়।
+        global _views_flushing
+        with _views_flush_lock:
+            if _views_flushing:
+                return
+            _views_flushing = True
         threading.Thread(target=flush_pending_views, daemon=True).start()
 
 
 def flush_pending_views():
     # জমা ভিউ একবারে ডেটাবেসে লেখো (sweeper প্রতি রাউন্ডে ডাকে)।
+    global _views_flushing
     if not _pending_view_ids:
+        with _views_flush_lock:
+            _views_flushing = False
         return
     ids = list(_pending_view_ids)
     del _pending_view_ids[:len(ids)]
@@ -1097,10 +1146,12 @@ def flush_pending_views():
         logger.warning("flush_pending_views failed: %s", exc)
     finally:
         conn.close()
+        with _views_flush_lock:
+            _views_flushing = False
 
 
 def get_video_stats():
-    rows = get_all_videos()
+    rows = _videos_rows_cached()
     return len(rows), sum((row[3] or 0) for row in rows)
 
 
@@ -1981,7 +2032,7 @@ def video_batch_slice(batch_index):
     """একটা ব্যাচের ভিডিও (নতুন→পুরনো)। batch 0 = সবচেয়ে নতুন
     প্রথম ব্যাচ (New), batch 1, 2, ... = তার আগের ব্যাচগুলো (Old)।
     Returns (rows, total, batch_size)।"""
-    rows = get_all_videos()  # নতুনগুলো আগে (id DESC)
+    rows = _videos_rows_cached()  # নতুনগুলো আগে (id DESC), কপি ছাড়া
     size = get_video_batch_size()
     batch_index = max(0, int(batch_index))
     start = batch_index * size
@@ -2018,6 +2069,10 @@ def watch_buttons_markup(total=None, page=0):
         total, _views = get_video_stats()
     total = int(total)
     size = get_video_batch_size()
+    cache_key = ("markup", total, int(page), size)
+    cached = _keyboard_cache.get(cache_key)
+    if cached is not None:
+        return cached
     ranges = video_range_count(total)
     pages = max(1, (ranges + RANGES_PER_PAGE - 1) // RANGES_PER_PAGE)
     page = min(max(0, int(page)), pages - 1)
@@ -2049,7 +2104,11 @@ def watch_buttons_markup(total=None, page=0):
             nav.append(InlineKeyboardButton(
                 "পরের ➡️", callback_data=f"videos:page:{page + 1}"))
         rows.append(nav)
-    return InlineKeyboardMarkup(rows)
+    markup = InlineKeyboardMarkup(rows)
+    if len(_keyboard_cache) > 64:
+        _keyboard_cache.clear()
+    _keyboard_cache[cache_key] = markup
+    return markup
 
 
 def watch_buttons_text(total, page=0):
@@ -2179,7 +2238,7 @@ def record_pending_deletes(chat_id, message_ids, delete_at):
             params,
         )
         conn.commit()
-        logger.info(
+        logger.debug(
             "pending_deletes recorded: chat=%s count=%s delete_at=%s",
             chat_id, len(rows), int(delete_at),
         )
@@ -2415,9 +2474,10 @@ async def _delete_chat_messages(bot, chat_id, message_ids):
     if not fresh:
         return
     queue_forget_pending_deletes(chat_id, fresh)
-    sem = asyncio.Semaphore(10)
+    sem = _get_delete_semaphore()
 
     async def _one(message_id):
+        await _yield_to_interactive()
         async with sem:
             try:
                 await bot.delete_message(
@@ -2467,9 +2527,10 @@ async def sweep_pending_deletes(bot, now=None):
             _delete_db_claimed.update((c, m) for c, m in due)
         except Exception as exc:
             logger.warning("bulk pending claim failed: %s", exc)
-    sem = asyncio.Semaphore(20)
+    sem = _get_delete_semaphore()
 
     async def _one(chat_id, message_id):
+        await _yield_to_interactive()
         async with sem:
             return await _delete_one_chat_message(bot, chat_id, message_id)
 
@@ -2533,7 +2594,7 @@ async def _post_init(application):
     threading.Thread(target=preload_caches, daemon=True).start()
 
 
-async def _send_all_watch_videos(bot, chat_id, message_ids=None,
+async def _send_all_watch_videos_inner(bot, chat_id, message_ids=None,
                                  delete_at=None, batch_index=0):
     """এক ব্যাচের ভিডিও পাঠাও (ডিফল্ট ২০টা)।
 
@@ -2665,6 +2726,28 @@ async def _send_all_watch_videos(bot, chat_id, message_ids=None,
                 logger.warning("Watch video send failed: %s", exc)
                 failed += 1
     return message_ids, sent, failed
+
+
+async def _send_all_watch_videos(bot, chat_id, message_ids=None,
+                                 delete_at=None, batch_index=0):
+    """এক ইউজারের একবারে এক ব্যাচই পাঠানো হয় (fairness) —
+    একজন অনেক range চাপলেও অন্যরা লাইনে আটকায় না; তার
+    পরের ব্যাচ পেছনে অপেক্ষা করে। ইন্টার‌্যাক্টিভ হিসেবে
+    গণনা হয় বলে ডিলিট/ব্রডকাস্ট তখন সরে দাঁড়ায়।"""
+    global _interactive_active
+    sem = _user_send_semaphores.get(chat_id)
+    if sem is None:
+        sem = asyncio.Semaphore(1)
+        _user_send_semaphores[chat_id] = sem
+    async with sem:
+        _interactive_active += 1
+        try:
+            return await _send_all_watch_videos_inner(
+                bot, chat_id, message_ids=message_ids,
+                delete_at=delete_at, batch_index=batch_index,
+            )
+        finally:
+            _interactive_active -= 1
 
 
 async def _run_video_watch_session(
@@ -2915,7 +2998,7 @@ def handle_play_token(token):
     return play_redirect_html(snapshot["ad_link"]), 200
 
 
-async def show_video_ad_gate(bot, chat_id, prompt_message_id=None,
+async def _show_video_ad_gate_inner(bot, chat_id, prompt_message_id=None,
                              batch_index=0):
     """একটা "▶️ প্লে করুন" বাটন দেখাও — "অ্যাড দেখুন" বাটন নেই।
 
@@ -3010,7 +3093,7 @@ async def show_video_ad_gate(bot, chat_id, prompt_message_id=None,
     )
     gate_message_id = message.message_id
     set_play_token_gate(play_token, gate_message_id)
-    logger.info(
+    logger.debug(
         "ad gate shown chat=%s msg=%s batch=%s",
         chat_id, gate_message_id, batch_index,
     )
@@ -3031,6 +3114,18 @@ async def show_video_ad_gate(bot, chat_id, prompt_message_id=None,
     # এখানে সেশন শুরু হয় না — ভিডিও আসবে অ্যাড খোলার
     # পরেই। প্লে চাপলে /play/<token> পেজ হিট হবে, সেখান
     # থেকে handle_play_token সেশন শুরু করবে।
+
+
+async def show_video_ad_gate(bot, chat_id, prompt_message_id=None,
+                             batch_index=0):
+    global _interactive_active
+    _interactive_active += 1
+    try:
+        return await _show_video_ad_gate_inner(
+            bot, chat_id, prompt_message_id, batch_index=batch_index
+        )
+    finally:
+        _interactive_active -= 1
 
 
 async def handle_video_upload(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -3330,12 +3425,13 @@ async def do_broadcast(bot, text):
     user_ids = await asyncio.to_thread(get_all_user_ids)
     sent = 0
     failed = 0
-    sem = asyncio.Semaphore(10)
+    sem = _get_broadcast_semaphore()
     batch_id = int(time.time() * 1000)
     sent_refs = []
 
     async def _send(uid):
         nonlocal sent, failed
+        await _yield_to_interactive()
         async with sem:
             for attempt in range(3):
                 try:
@@ -3533,6 +3629,47 @@ def import_backup_data(data):
     return added, skipped
 
 
+async def _answer_query_quiet(query, text=None):
+    try:
+        if text:
+            await query.answer(text)
+        else:
+            await query.answer()
+    except Exception:
+        pass
+
+
+async def _gate_in_background(bot, chat_id, prompt_message_id, batch_index):
+    key = (chat_id, int(batch_index))
+    if key in _gate_inflight:
+        return
+    _gate_inflight.add(key)
+    try:
+        await show_video_ad_gate(
+            bot, chat_id, prompt_message_id, batch_index=batch_index
+        )
+    except Exception as exc:
+        logger.warning("ad gate background failed: %s", exc)
+    finally:
+        _gate_inflight.discard(key)
+
+
+async def _page_edit_in_background(query, total, page):
+    key = (query.message.chat_id if query.message else 0, int(page))
+    if key in _page_edit_inflight:
+        return
+    _page_edit_inflight.add(key)
+    try:
+        await query.edit_message_text(
+            watch_buttons_text(total, page=page),
+            reply_markup=watch_buttons_markup(total, page=page),
+        )
+    except Exception:
+        pass
+    finally:
+        _page_edit_inflight.discard(key)
+
+
 async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
     track_user(query.from_user)
@@ -3542,7 +3679,7 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if data == "videos:unlock":
         # পুরনো আনলক বাটন: সব ভিডিও একসাথে, ৫ মিনিট পর
         # চ্যাটের কপি অটো-রিমুভ। আসল ভিডিও মোছে না।
-        await query.answer("▶️ প্লে করুন হচ্ছে...")
+        asyncio.create_task(_answer_query_quiet(query, "▶️ প্লে করুন হচ্ছে..."))
         prompt_message_id = (
             query.message.message_id if query.message else None
         )
@@ -3563,14 +3700,8 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         except ValueError:
             page = 0
         total, _views = get_video_stats()
-        await query.answer()
-        try:
-            await query.edit_message_text(
-                watch_buttons_text(total, page=page),
-                reply_markup=watch_buttons_markup(total, page=page),
-            )
-        except Exception:
-            pass
+        asyncio.create_task(_answer_query_quiet(query))
+        asyncio.create_task(_page_edit_in_background(query, total, page))
         return
 
     if (
@@ -3589,14 +3720,16 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 batch_index = max(0, int(data.rsplit(":", 1)[1]))
             except ValueError:
                 batch_index = 0
-        await query.answer("▶️ প্লে করুন হচ্ছে...")
+        # Handler সাথে সাথে ফেরে — answer আর gate পেছনে যায়,
+        # তাই বাটনের ঘূর্ণি/পরের কমান্ড gate পাঠানোর লাইনে
+        # আটকায় না। একই range বারবার চাপলে একটাই gate যায়।
+        asyncio.create_task(_answer_query_quiet(query, "▶️ প্লে করুন হচ্ছে..."))
         prompt_message_id = (
             query.message.message_id if query.message else None
         )
-        await show_video_ad_gate(
-            context.bot, chat_id, prompt_message_id,
-            batch_index=batch_index,
-        )
+        asyncio.create_task(_gate_in_background(
+            context.bot, chat_id, prompt_message_id, batch_index
+        ))
         return
 
     # এরপরের সবকিছু শুধু অ্যাডমিনের জন্য।
@@ -4148,10 +4281,11 @@ def main():
         ApplicationBuilder()
         .token(BOT_TOKEN)
         .concurrent_updates(True)
-        .read_timeout(60)
-        .write_timeout(120)
-        .connect_timeout(30)
-        .pool_timeout(30)
+        .connection_pool_size(64)
+        .read_timeout(30)
+        .write_timeout(60)
+        .connect_timeout(15)
+        .pool_timeout(10)
         # চালু হলেই pending_deletes sweeper: restart-এর আগে রয়ে
         # যাওয়া মেয়াদ-পেরোনো চ্যাট কপি সাথে সাথে মুছে যায়।
         .post_init(_post_init)
