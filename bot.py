@@ -275,14 +275,23 @@ SEED_AD_LINKS = [
 ]
 
 
+_menu_cache = {}
+
 def main_menu(user_id):
-    rows = [
-        [KeyboardButton("🎬 ভিডিও দেখুন")],
-        [KeyboardButton("📥 ভিডিও ডাউনলোড")],
-    ]
-    if is_admin(user_id):
-        rows.append([KeyboardButton("⚙️ অ্যাডমিন প্যানেল")])
-    return ReplyKeyboardMarkup(rows, resize_keyboard=True)
+    # মেনু প্রতিবার নতুন করে বানানো নয় — দুটো তৈরি মেনুই
+    # (সাধারণ/অ্যাডমিন) বারবার ব্যবহার হয়, প্রথম কমান্ড দ্রুত।
+    admin = is_admin(user_id)
+    markup = _menu_cache.get(admin)
+    if markup is None:
+        rows = [
+            [KeyboardButton("🎬 ভিডিও দেখুন")],
+            [KeyboardButton("📥 ভিডিও ডাউনলোড")],
+        ]
+        if admin:
+            rows.append([KeyboardButton("⚙️ অ্যাডমিন প্যানেল")])
+        markup = ReplyKeyboardMarkup(rows, resize_keyboard=True)
+        _menu_cache[admin] = markup
+    return markup
 
 
 # ---------------- ইউজার তালিকা (অ্যাডমিন কমান্ডের জন্য) ----------------
@@ -1437,6 +1446,7 @@ def short_title(title, limit=60):
 # - DB পড়তে সমস্যা হলে env-এর মূল অ্যাডমিন সবসময় কাজ করবে।
 _extra_admins_cache = None
 _extra_admins_cache_at = 0.0
+_extra_admins_refreshing = False
 
 
 def _parse_admin_ids(raw):
@@ -1474,12 +1484,20 @@ def is_main_admin(user_id):
 def extra_admin_ids(force=False):
     """প্যানেল থেকে যোগ করা অতিরিক্ত অ্যাডমিন (DB settings-এ থাকে)।"""
     global _extra_admins_cache, _extra_admins_cache_at
+    global _extra_admins_refreshing
     now = time.time()
-    if (
-        not force
-        and _extra_admins_cache is not None
-        and now - _extra_admins_cache_at < 30
-    ):
+    if not force and _extra_admins_cache is not None:
+        # ক্যাশ থাকলে handler কখনো ডেটাবেসের জন্য থামে না —
+        # পুরনো তালিকাই সাথে সাথে ফেরে, নতুনটা পেছনে ভরে।
+        if now - _extra_admins_cache_at >= 30 and not _extra_admins_refreshing:
+            _extra_admins_refreshing = True
+            def _refresh():
+                global _extra_admins_refreshing
+                try:
+                    extra_admin_ids(force=True)
+                finally:
+                    _extra_admins_refreshing = False
+            threading.Thread(target=_refresh, daemon=True).start()
         return list(_extra_admins_cache)
     try:
         ids = _parse_admin_ids(get_setting("extra_admin_ids", ""))
@@ -1573,8 +1591,13 @@ def esc(value):
     return html.escape(str(value), quote=False)
 
 
+_welcome_cache = None
+
 def welcome_text():
-    return (
+    global _welcome_cache
+    if _welcome_cache is not None:
+        return _welcome_cache
+    _welcome_cache = (
         f"👋 স্বাগতম! {BOT_NAME}-এ।\n\n"
         "📥 ভিডিও ডাউনলোড\n\n"
         "YouTube, TikTok, Facebook বা Instagram ভিডিওর লিংক এখানে পাঠাও —\n"
@@ -1591,6 +1614,7 @@ def welcome_text():
         "নিচের \"🎬 ভিডিও দেখুন\" বাটনে চাপ দিয়ে ▶️ প্লে করুন চাপলেই\n"
         "বটে থাকা সব ভিডিও একসাথে দেখতে পারবে।"
     )
+    return _welcome_cache
 
 
 # ---------------- ভিডিও ডাউনলোড (YouTube / TikTok / Facebook / Instagram) ----------------
@@ -1704,10 +1728,22 @@ async def download_and_send_video(update, context, url):
     """লিংক থেকে ভিডিও ডাউনলোড করে পাঠাও।"""
     global _total_downloads
     chat_id = update.effective_chat.id
+    # আগে সাথে সাথে জানাও — আগের ডাউনলোড চললেও এই ইউজার
+    # লাইনে আটকে নীরব থাকবে না।
+    queued = _download_lock.locked()
+    status_msg = await context.bot.send_message(
+        chat_id=chat_id,
+        text=("⏳ আগের ভিডিওটা নামছে, তোমারটা লাইনে আছে — "
+              "শেষ হলেই শুরু হবে..." if queued else
+              "⬇️ ভিডিও ডাউনলোড করছি, একটু অপেক্ষা করো..."),
+    )
     async with _download_lock:
-        status_msg = await context.bot.send_message(
-            chat_id=chat_id, text="⬇️ ভিডিও ডাউনলোড করছি, একটু অপেক্ষা করো..."
-        )
+        if queued:
+            try:
+                await status_msg.edit_text(
+                    "⬇️ ভিডিও ডাউনলোড করছি, একটু অপেক্ষা করো...")
+            except Exception:
+                pass
         tmpdir, path, title, error = await asyncio.to_thread(download_video, url)
         if error:
             code, _, detail = error.partition("|")
@@ -1810,15 +1846,43 @@ def start_health_server():
 
 # ---------------- Handlers ----------------
 
+_bg_reply_tasks = set()
+_recent_starts = {}
+
+def _spawn(coro):
+    """জবাব পেছনে পাঠাও — handler সাথে সাথে ফেরে, পরের
+    কমান্ড লাইনে আটকায় না।"""
+    task = asyncio.ensure_future(coro)
+    _bg_reply_tasks.add(task)
+    task.add_done_callback(_bg_reply_tasks.discard)
+    return task
+
+async def _reply_quiet(message, text, reply_markup=None):
+    try:
+        await message.reply_text(text, reply_markup=reply_markup)
+    except Exception as exc:
+        logger.warning("reply failed: %s", exc)
+
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     track_user(update.effective_user)
     context.user_data.clear()
-    await update.message.reply_text(welcome_text(), reply_markup=main_menu(update.effective_user.id))
+    uid = update.effective_user.id
+    now = time.time()
+    # একই ইউজার পরপর /start চাপলে একটাই জবাব যাবে।
+    if now - _recent_starts.get(uid, 0) < 2:
+        return
+    _recent_starts[uid] = now
+    if len(_recent_starts) > 5000:
+        _recent_starts.clear()
+        _recent_starts[uid] = now
+    _spawn(_reply_quiet(update.message, welcome_text(), main_menu(uid)))
 
 
 async def menu_video(update: Update, context: ContextTypes.DEFAULT_TYPE):
     context.user_data.clear()
-    await update.message.reply_text(welcome_text(), reply_markup=main_menu(update.effective_user.id))
+    _spawn(_reply_quiet(
+        update.message, welcome_text(),
+        main_menu(update.effective_user.id)))
 
 
 async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -1851,7 +1915,7 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
             return
         if awaiting == "ad_link":
             if text.startswith("http://") or text.startswith("https://"):
-                _link_id, total = add_ad_link(text)
+                _link_id, total = await asyncio.to_thread(add_ad_link, text)
                 await update.message.reply_text(
                     "✅ অ্যাড লিংক যোগ হয়েছে!\n\n"
                     f"🔗 {text}\n\n"
@@ -1873,13 +1937,13 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 video_id = int(awaiting.split(":", 1)[1])
             except ValueError:
                 video_id = 0
-            if get_video(video_id) is None:
+            if await asyncio.to_thread(get_video, video_id) is None:
                 await update.message.reply_text(
                     "❌ এই ভিডিওটা আর নেই।", reply_markup=main_menu(user_id)
                 )
                 return
             new_title = text[:200]
-            update_video_title(video_id, new_title)
+            await asyncio.to_thread(update_video_title, video_id, new_title)
             await update.message.reply_text(
                 f"✅ নাম বদল হয়েছে!\n\n🎬 #{video_id} — {new_title}",
                 reply_markup=main_menu(user_id),
@@ -1898,21 +1962,21 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
             value = int(digits)
             if awaiting == "auto_remove_minutes":
                 value = max(1, min(60, value))
-                set_setting("auto_remove_seconds", str(value * 60))
+                await asyncio.to_thread(set_setting, "auto_remove_seconds", str(value * 60))
                 await update.message.reply_text(
                     f"✅ অটো-ডিলিট সময় এখন {value} মিনিট।",
                     reply_markup=main_menu(user_id),
                 )
             elif awaiting == "video_batch_size":
                 value = max(10, min(100, value))
-                set_setting("video_batch_size", str(value))
+                await asyncio.to_thread(set_setting, "video_batch_size", str(value))
                 await update.message.reply_text(
                     f"✅ এখন New/Old এক চাপে {value}টা করে ভিডিও আসবে।",
                     reply_markup=main_menu(user_id),
                 )
             else:
                 value = max(0, min(60, value))
-                set_setting("ad_delay_seconds", str(value))
+                await asyncio.to_thread(set_setting, "ad_delay_seconds", str(value))
                 await update.message.reply_text(
                     f"✅ অ্যাডের পর ভিডিও এখন {value} সেকেন্ডে আসবে।",
                     reply_markup=main_menu(user_id),
@@ -1926,20 +1990,20 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 )
                 return
             digits = text.strip().replace(" ", "")
-            ok, msg = add_extra_admin(digits)
+            ok, msg = await asyncio.to_thread(add_extra_admin, digits)
             if not ok and "numeric" in msg:
                 context.user_data["awaiting"] = "add_admin_id"
                 await update.message.reply_text(
                     msg + "\nআবার ID লিখে পাঠাও, অথবা বাতিল লিখো।"
                 )
                 return
-            text2, markup = admins_text_markup()
+            text2, markup = await asyncio.to_thread(admins_text_markup)
             await update.message.reply_text(
                 msg + "\n\n" + text2, reply_markup=markup
             )
             return
         if awaiting == "broadcast":
-            if not get_all_user_ids():
+            if not await asyncio.to_thread(get_all_user_ids):
                 await update.message.reply_text(
                     "❌ এখনো কোনো ইউজার নেই — কেউ বট ব্যবহার করেনি।",
                     reply_markup=main_menu(user_id),
@@ -1970,7 +2034,7 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await menu_video(update, context)
         return
     if text in ("🎬 ভিডিও দেখুন", "🎬 ভিডিও"):
-        await show_video_play_prompt(update.message.reply_text)
+        _spawn(show_video_play_prompt(update.message.reply_text))
         return
     if text == "⚙️ অ্যাডমিন প্যানেল":
         if is_admin(user_id):
@@ -1983,15 +2047,16 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
     url_match = VIDEO_URL_RE.search(text)
     if url_match:
-        await download_and_send_video(update, context, url_match.group(0))
+        # ডাউনলোড পেছনে — ack সাথে সাথে যাবে, handler ফিরবে।
+        _spawn(download_and_send_video(update, context, url_match.group(0)))
         return
-    await update.message.reply_text(
+    _spawn(_reply_quiet(update.message,
         "📥 ভিডিও ডাউনলোড করতে লিংক পাঠাও — YouTube, TikTok, Facebook "
         "বা Instagram।\n"
         "🎬 আর বটের ভিডিও দেখতে নিচের \"🎬 ভিডিও দেখুন\" বাটনে চাপ দাও।\n\n"
         "যেমন: https://www.youtube.com/watch?v=...",
-        reply_markup=main_menu(user_id),
-    )
+        main_menu(user_id),
+    ))
 
 
 async def handle_photo(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -2000,11 +2065,12 @@ async def handle_photo(update: Update, context: ContextTypes.DEFAULT_TYPE):
     ):
         return
     track_user(update.effective_user)
-    await update.message.reply_text(
+    _spawn(_reply_quiet(
+        update.message,
         "📥 ভিডিও ডাউনলোড করতে লিংক পাঠাও, আর 🎬 ভিডিও দেখতে "
         "\"🎬 ভিডিও দেখুন\" বাটনে চাপ দাও।",
-        reply_markup=main_menu(update.effective_user.id),
-    )
+        main_menu(update.effective_user.id),
+    ))
 
 
 # ---------------- ভিডিও: প্লে করুন, অ্যাড, সব ভিডিও, অটো-রিমুভ ----------------
