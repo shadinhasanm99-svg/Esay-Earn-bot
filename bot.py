@@ -281,7 +281,7 @@ _shared_is_turso = False
 # আটকে যেত, কমান্ডে ১৫-২০ সেকেন্ড লাগত। এখন Turso-তে
 # ৪টা কানেকশন পাশাপাশি চলে; প্রতিটা কাজ একটা কানেকশন
 # ধরে (execute+commit একই কানেকশনে) শেষ হলে ছেড়ে দেয়।
-DB_POOL_SIZE = 4
+DB_POOL_SIZE = 1  # round-3: 4টা Turso কানেকশন একসাথে লিখতে গিয়ে SQLITE_BUSY-তে সব আটকে যাচ্ছিল; একটাই কানেকশন নিরাপদ
 _db_pool = []          # [{"conn":..., "is_turso":bool, "lock":Lock}]
 _db_pool_lock = threading.Lock()
 _db_pool_rr = 0
@@ -300,14 +300,67 @@ _SQL_ERROR_HINTS = (
 )
 
 
+_cache_refreshing = set()
+_cache_refresh_lock = threading.Lock()
+
+
+def _refresh_cache_bg(name, loader):
+    """ক্যাশ পেছনের থ্রেডে নতুন করে ভরো; ততক্ষণ পুরনোটাই চলবে।
+    Event loop-এ কখনো ডেটাবেসের জন্য অপেক্ষা হবে না।"""
+    with _cache_refresh_lock:
+        if name in _cache_refreshing:
+            return
+        _cache_refreshing.add(name)
+
+    def _run():
+        try:
+            loader()
+        except Exception as exc:
+            logger.warning("cache refresh %s failed: %s", name, exc)
+        finally:
+            with _cache_refresh_lock:
+                _cache_refreshing.discard(name)
+
+    threading.Thread(target=_run, daemon=True).start()
+
+
 def _invalidate_videos_cache():
-    global _videos_cache
-    _videos_cache = None
+    # পুরনো ক্যাশ ফেলে দিলে পরের কমান্ড event loop-এ ডেটাবেস
+    # টানতে গিয়ে সবাইকে আটকে দিত। পুরনোটা রেখে পেছনে নতুনটা
+    # ভরো; ক্যাশ একদম খালি থাকলে তবেই None থাকে।
+    if _videos_cache is not None:
+        def _load():
+            global _videos_cache
+            conn = db_connect()
+            try:
+                _videos_cache = [
+                    tuple(row)
+                    for row in conn.execute(
+                        "SELECT id, file_id, title, views, added_at, "
+                        "COALESCE(file_unique_id, '') FROM videos "
+                        "ORDER BY id DESC"
+                    ).fetchall()
+                ]
+            finally:
+                conn.close()
+        _refresh_cache_bg("videos", _load)
 
 
 def _invalidate_ad_links_cache():
-    global _ad_links_cache
-    _ad_links_cache = None
+    if _ad_links_cache is not None:
+        def _load():
+            global _ad_links_cache
+            conn = db_connect()
+            try:
+                _ad_links_cache = [
+                    tuple(row)
+                    for row in conn.execute(
+                        "SELECT id, url FROM ad_links ORDER BY id"
+                    ).fetchall()
+                ]
+            finally:
+                conn.close()
+        _refresh_cache_bg("ad_links", _load)
 
 
 def _open_connection():
@@ -454,7 +507,7 @@ def _slot_conn(slot):
             slot["conn"], slot["is_turso"] = conn, True
             _invalidate_videos_cache()
             _invalidate_ad_links_cache()
-            globals().__setitem__("_settings_cache", None)
+            pass  # settings cache stale-ই থাকবে, loop আটকাবে না
             logger.info("Turso abar jukto hoyeche — sthayi database-e fire gelam")
     return slot["conn"]
 
@@ -515,7 +568,7 @@ def _run_db_on_slot(slot, method, sql, params):
             _ensure_tables(conn)
             _invalidate_videos_cache()
             _invalidate_ad_links_cache()
-            globals().__setitem__("_settings_cache", None)
+            pass  # settings cache stale-ই থাকবে, loop আটকাবে না
             if params is None:
                 return getattr(conn, method)(sql)
             return getattr(conn, method)(sql, params)
@@ -532,33 +585,73 @@ class _SharedConnection:
 
     def __init__(self):
         self._slot = None
+        self._ops = 0
 
     def _get_slot(self):
         if self._slot is None:
             self._slot = _acquire_slot()
         return self._slot
 
+    def _run(self, method, sql, params):
+        # SQLITE_BUSY এলে (অন্য লেখা চলছে) একটু অপেক্ষা করে আবার
+        # চেষ্টা — শুধু প্রথম কাজে, যাতে আগের অসমাপ্ত লেখা
+        # rollback-এ হারিয়ে না যায়।
+        for attempt in range(6):
+            try:
+                result = _run_db_on_slot(
+                    self._get_slot(), method, sql, params
+                )
+                self._ops += 1
+                return result
+            except Exception as exc:
+                if (
+                    self._ops == 0
+                    and "busy" in str(exc).lower()
+                    and attempt < 5
+                ):
+                    try:
+                        self._slot["conn"].rollback()
+                    except Exception:
+                        pass
+                    time.sleep(0.2 * (attempt + 1))
+                    continue
+                raise
+
     def execute(self, sql, params=None):
-        return _run_db_on_slot(self._get_slot(), "execute", sql, params)
+        return self._run("execute", sql, params)
 
     def executemany(self, sql, params):
-        return _run_db_on_slot(self._get_slot(), "executemany", sql, params)
+        return self._run("executemany", sql, params)
 
     def commit(self):
         slot = self._get_slot()
         conn = _slot_conn(slot)
-        try:
-            conn.commit()
-        except Exception as exc:
-            if slot["is_turso"] and not _is_sql_error(exc):
-                logger.warning("Turso commit failed (%s) — reconnect hobe", exc)
-                _drop_slot_conn(slot)
+        for attempt in range(6):
+            try:
+                conn.commit()
+                self._ops = 0
                 return
-            raise
+            except Exception as exc:
+                if "busy" in str(exc).lower() and attempt < 5:
+                    time.sleep(0.2 * (attempt + 1))
+                    continue
+                if slot["is_turso"] and not _is_sql_error(exc):
+                    logger.warning("Turso commit failed (%s) — reconnect hobe", exc)
+                    _drop_slot_conn(slot)
+                    return
+                raise
 
     def close(self):
         if self._slot is not None:
             slot, self._slot = self._slot, None
+            # খোলা interactive transaction থাকলে বন্ধ করো — না হলে
+            # Turso-তে lock/idle stream আটকে থেকে পরের লেখায়
+            # SQLITE_BUSY আর "stream idle" rollback আসে।
+            if slot["conn"] is not None:
+                try:
+                    slot["conn"].rollback()
+                except Exception:
+                    pass
             slot["lock"].release()
 
 
@@ -981,7 +1074,7 @@ def increment_views_many(video_ids):
     _bump_cached_views(ids)
     _pending_view_ids.extend(ids)
     if len(_pending_view_ids) >= 200:
-        flush_pending_views()
+        threading.Thread(target=flush_pending_views, daemon=True).start()
 
 
 def flush_pending_views():
@@ -1191,7 +1284,8 @@ def add_ad_link(url):
             ).fetchone()
             link_id = row[0] if row else 0
         total = conn.execute("SELECT COUNT(*) FROM ad_links").fetchone()[0]
-        _invalidate_ad_links_cache()
+        if _ad_links_cache is not None:
+            _ad_links_cache.append((link_id, url))
         return link_id, total
     finally:
         conn.close()
@@ -1219,7 +1313,10 @@ def delete_ad_link(link_id):
     try:
         conn.execute("DELETE FROM ad_links WHERE id = ?", (link_id,))
         conn.commit()
-        _invalidate_ad_links_cache()
+        if _ad_links_cache is not None:
+            _ad_links_cache[:] = [
+                r for r in _ad_links_cache if r[0] != link_id
+            ]
     finally:
         conn.close()
 
@@ -1229,7 +1326,8 @@ def clear_ad_links():
     try:
         conn.execute("DELETE FROM ad_links")
         conn.commit()
-        _invalidate_ad_links_cache()
+        if _ad_links_cache is not None:
+            _ad_links_cache[:] = []
     finally:
         conn.close()
 
