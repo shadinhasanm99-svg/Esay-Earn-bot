@@ -2105,7 +2105,7 @@ async def send_watch_buttons(bot, chat_id, total=None, note=None,
     if old_id and old_id not in _buttons_with_expiry:
         # মেয়াদওয়ালা (আগের ব্যাচের) বাটন এখন মোছা হবে না —
         # ওটা ওই ব্যাচের ৫ মিনিট শেষেই মুছবে, ভিডিওগুলোর সাথে।
-        await asyncio.to_thread(forget_pending_deletes, chat_id, [old_id])
+        queue_forget_pending_deletes( chat_id, [old_id])
         try:
             await bot.delete_message(chat_id=chat_id, message_id=old_id)
         except Exception:
@@ -2117,7 +2117,7 @@ async def send_watch_buttons(bot, chat_id, total=None, note=None,
     _watch_buttons_messages[chat_id] = message.message_id
     if delete_at is not None:
         _buttons_with_expiry.add(message.message_id)
-        await asyncio.to_thread(record_pending_deletes, chat_id, [message.message_id], delete_at)
+        queue_pending_deletes( chat_id, [message.message_id], delete_at)
         _schedule_delayed_delete(
             bot, chat_id, [message.message_id], delete_at
         )
@@ -2213,6 +2213,110 @@ def forget_pending_deletes(chat_id, message_ids):
         conn.close()
 
 
+# ---- pending_deletes হিসাব পেছনে জমিয়ে একবারে লেখা ----
+# আগে প্রতিটা অ্যালবাম/হেডার/বাটন পাঠানোর পর সেশনটা ডেটাবেসে
+# লেখা শেষ হওয়ার অপেক্ষা করত। একটাই Turso কানেকশন বলে অনেক
+# ইউজার একসাথে ভিডিও চাইলে ওই লেখার লাইনেই সবাই আটকে যেত।
+# এখন হিসাব মেমরির লাইনে জমা হয়, পেছনের থ্রেড ০.২৫ সেকেন্ড
+# পরপর জমাগুলো একটাই লেখায় (এক commit) সেরে ফেলে — ভিডিও
+# পাঠানো আর ডেটাবেসের জন্য থামে না। ক্রম ঠিক থাকে: পরপর
+# একই ধরনের কাজই শুধু একসাথে মেশে।
+_pending_ops = []
+_pending_ops_lock = threading.Lock()
+_pending_ops_worker_started = False
+
+
+def _pending_ops_worker():
+    while True:
+        time.sleep(0.25)
+        with _pending_ops_lock:
+            ops = _pending_ops[:]
+            del _pending_ops[:]
+        if not ops:
+            continue
+        i = 0
+        while i < len(ops):
+            kind = ops[i][0]
+            j = i
+            while j < len(ops) and ops[j][0] == kind:
+                j += 1
+            group = ops[i:j]
+            i = j
+            try:
+                if kind == "record":
+                    rows = [row for _k, r in group for row in r]
+                    conn = db_connect()
+                    try:
+                        for k in range(0, len(rows), 100):
+                            chunk = rows[k:k + 100]
+                            marks = ",".join("(?, ?, ?)" for _ in chunk)
+                            flat = [v for row in chunk for v in row]
+                            conn.execute(
+                                "INSERT INTO pending_deletes "
+                                "(chat_id, message_id, delete_at) "
+                                f"VALUES {marks} "
+                                "ON CONFLICT(chat_id, message_id) "
+                                "DO UPDATE SET delete_at = excluded.delete_at",
+                                flat,
+                            )
+                        conn.commit()
+                    finally:
+                        conn.close()
+                else:
+                    by_chat = {}
+                    for _k, chat_id, ids in group:
+                        by_chat.setdefault(chat_id, []).extend(ids)
+                    conn = db_connect()
+                    try:
+                        for chat_id, ids in by_chat.items():
+                            ids = list(dict.fromkeys(ids))
+                            for k in range(0, len(ids), 100):
+                                chunk = ids[k:k + 100]
+                                marks = ",".join("?" for _ in chunk)
+                                conn.execute(
+                                    "DELETE FROM pending_deletes "
+                                    f"WHERE chat_id = ? AND message_id IN ({marks})",
+                                    [chat_id] + chunk,
+                                )
+                        conn.commit()
+                    finally:
+                        conn.close()
+            except Exception as exc:
+                logger.warning("pending ops flush failed: %s", exc)
+
+
+def _queue_pending_op(op):
+    global _pending_ops_worker_started
+    with _pending_ops_lock:
+        _pending_ops.append(op)
+        if not _pending_ops_worker_started:
+            _pending_ops_worker_started = True
+            threading.Thread(
+                target=_pending_ops_worker, daemon=True
+            ).start()
+
+
+def queue_pending_deletes(chat_id, message_ids, delete_at):
+    """হিসাবটা লাইনে জমা দাও — ডেটাবেসের অপেক্ষা না করেই ফেরত।"""
+    rows = [
+        (chat_id, int(message_id), float(delete_at))
+        for message_id in dict.fromkeys(message_ids)
+        if message_id
+    ]
+    if rows:
+        _queue_pending_op(("record", rows))
+
+
+def queue_forget_pending_deletes(chat_id, message_ids):
+    ids = [
+        int(message_id)
+        for message_id in dict.fromkeys(message_ids)
+        if message_id
+    ]
+    if ids:
+        _queue_pending_op(("forget", chat_id, ids))
+
+
 def get_due_pending_deletes(now=None):
     """মেয়াদ পেরিয়ে যাওয়া (chat_id, message_id) জোড়ার তালিকা।"""
     if now is None:
@@ -2275,7 +2379,7 @@ async def _delete_one_chat_message(bot, chat_id, message_id):
     # ডাকা হয় (সেশনের মেয়াদ শেষে)। claim আগেই হয়ে থাকলে
     # ডেটাবেসে আর যাওয়ার দরকার নেই।
     if claim not in _delete_db_claimed:
-        await asyncio.to_thread(forget_pending_deletes, chat_id, [message_id])
+        queue_forget_pending_deletes( chat_id, [message_id])
     try:
         await bot.delete_message(chat_id=chat_id, message_id=message_id)
     except Exception as exc:
@@ -2285,19 +2389,54 @@ async def _delete_one_chat_message(bot, chat_id, message_id):
         # সাময়িক সমস্যা হলে ১ মিনিট পর আবার চেষ্টার জন্য ফিরিয়ে রাখো।
         _delete_claimed.discard(claim)
         _delete_db_claimed.discard(claim)
-        await asyncio.to_thread(
-            record_pending_deletes, chat_id, [message_id], time.time() + 60
+        queue_pending_deletes( chat_id, [message_id], time.time() + 60
         )
         return False
     return True
 
 
 async def _delete_chat_messages(bot, chat_id, message_ids):
-    """চ্যাটে পাঠানো কপিগুলো মোছো। ডেটাবেসের ভিডিও মোছা হয় না।"""
-    for message_id in dict.fromkeys(message_ids):
-        if not message_id:
+    """চ্যাটে পাঠানো কপিগুলো মোছো। ডেটাবেসের ভিডিও মোছা হয় না।
+
+    আগে একটা একটা করে মোছা হতো আর প্রতিটার জন্য আলাদা
+    ডেটাবেস লেখা — অনেক ব্যাচ একসাথে মেয়াদ শেষ হলে ওই
+    লাইনেই নতুন কমান্ড আটকে যেত। এখন হিসাব একবারে সরিয়ে
+    মোছাগুলো পাশাপাশি (সর্বোচ্চ ১০টা) হয়।"""
+    ids = [m for m in dict.fromkeys(message_ids) if m]
+    if not ids:
+        return
+    fresh = []
+    for message_id in ids:
+        claim = (chat_id, message_id)
+        if claim in _delete_claimed:
             continue
-        await _delete_one_chat_message(bot, chat_id, message_id)
+        _delete_claimed.add(claim)
+        fresh.append(message_id)
+    if not fresh:
+        return
+    queue_forget_pending_deletes(chat_id, fresh)
+    sem = asyncio.Semaphore(10)
+
+    async def _one(message_id):
+        async with sem:
+            try:
+                await bot.delete_message(
+                    chat_id=chat_id, message_id=message_id
+                )
+            except Exception as exc:
+                if _delete_is_permanent_failure(exc):
+                    return
+                logger.warning(
+                    "Watch message delete failed chat=%s msg=%s: %s",
+                    chat_id, message_id, exc,
+                )
+                _delete_claimed.discard((chat_id, message_id))
+                _delete_db_claimed.discard((chat_id, message_id))
+                queue_pending_deletes(
+                    chat_id, [message_id], time.time() + 60
+                )
+
+    await asyncio.gather(*(_one(m) for m in fresh))
 
 
 async def sweep_pending_deletes(bot, now=None):
@@ -2433,7 +2572,7 @@ async def _send_all_watch_videos(bot, chat_id, message_ids=None,
         ),
     )
     message_ids.append(header.message_id)
-    await asyncio.to_thread(record_pending_deletes, chat_id, [header.message_id], delete_at)
+    queue_pending_deletes( chat_id, [header.message_id], delete_at)
     _schedule_delayed_delete(bot, chat_id, [header.message_id], delete_at)
 
     for start in range(0, len(rows), 10):
@@ -2450,7 +2589,7 @@ async def _send_all_watch_videos(bot, chat_id, message_ids=None,
                 ]
                 global _album_send_semaphore
                 if _album_send_semaphore is None:
-                    _album_send_semaphore = asyncio.Semaphore(6)
+                    _album_send_semaphore = asyncio.Semaphore(12)
                 messages = None
                 for _attempt in range(3):
                     try:
@@ -2472,7 +2611,7 @@ async def _send_all_watch_videos(bot, chat_id, message_ids=None,
                         raise
                 album_ids = [m.message_id for m in messages]
                 message_ids.extend(album_ids)
-                await asyncio.to_thread(record_pending_deletes, chat_id, album_ids, delete_at)
+                queue_pending_deletes( chat_id, album_ids, delete_at)
                 _schedule_delayed_delete(bot, chat_id, album_ids, delete_at)
                 increment_views_many([row[0] for row in chunk])
                 sent += len(chunk)
@@ -2514,7 +2653,7 @@ async def _send_all_watch_videos(bot, chat_id, message_ids=None,
                         supports_streaming=True,
                     )
                 message_ids.append(message.message_id)
-                await asyncio.to_thread(record_pending_deletes, 
+                queue_pending_deletes( 
                     chat_id, [message.message_id], delete_at
                 )
                 _schedule_delayed_delete(
@@ -2541,7 +2680,7 @@ async def _run_video_watch_session(
     )
     if prompt_message_id:
         message_ids.append(prompt_message_id)
-        await asyncio.to_thread(record_pending_deletes, chat_id, [prompt_message_id], delete_at)
+        queue_pending_deletes( chat_id, [prompt_message_id], delete_at)
     try:
         total, _views = get_video_stats()
         if total == 0:
@@ -2549,7 +2688,7 @@ async def _run_video_watch_session(
                 chat_id=chat_id, text=EMPTY_VIDEOS_TEXT
             )
             message_ids.append(message.message_id)
-            await asyncio.to_thread(record_pending_deletes, 
+            queue_pending_deletes( 
                 chat_id, [message.message_id],
                 time.time() + get_auto_remove_seconds(),
             )
@@ -2581,7 +2720,7 @@ async def _run_video_watch_session(
                 text="❌ ভিডিওগুলো পাঠানো যায়নি — একটু পরে আবার চেষ্টা করো।",
             )
             message_ids.append(message.message_id)
-            await asyncio.to_thread(record_pending_deletes, 
+            queue_pending_deletes( 
                 chat_id, [message.message_id], delete_at
             )
         elif failed:
@@ -2590,7 +2729,7 @@ async def _run_video_watch_session(
                 text=f"⚠️ {failed}টা ভিডিও পাঠানো যায়নি, বাকিগুলো এসেছে।",
             )
             message_ids.append(message.message_id)
-            await asyncio.to_thread(record_pending_deletes, 
+            queue_pending_deletes( 
                 chat_id, [message.message_id], delete_at
             )
 
@@ -2615,7 +2754,7 @@ async def _run_video_watch_session(
                 text="❌ কিছু একটা সমস্যা হয়েছে — আবার ▶️ প্লে করুন চাপ দাও।",
             )
             message_ids.append(message.message_id)
-            await asyncio.to_thread(record_pending_deletes, 
+            queue_pending_deletes( 
                 chat_id, [message.message_id],
                 time.time() + min(10, get_auto_remove_seconds()),
             )
@@ -2811,7 +2950,7 @@ async def show_video_ad_gate(bot, chat_id, prompt_message_id=None,
             )
             empty_message_id = message.message_id
         if empty_message_id:
-            await asyncio.to_thread(record_pending_deletes, 
+            queue_pending_deletes( 
                 chat_id, [empty_message_id],
                 time.time() + get_auto_remove_seconds(),
             )
@@ -2879,7 +3018,7 @@ async def show_video_ad_gate(bot, chat_id, prompt_message_id=None,
     # চাপলেও আটকে থাকবে না। সেশন শুরু হলে একই id আবার
     # লেখা হয় (upsert), হিসাব একটাই থাকে।
     gate_delete_at = time.time() + get_auto_remove_seconds()
-    await asyncio.to_thread(record_pending_deletes, chat_id, [gate_message_id], gate_delete_at)
+    queue_pending_deletes( chat_id, [gate_message_id], gate_delete_at)
     _schedule_delayed_delete(
         bot, chat_id, [gate_message_id], gate_delete_at
     )
@@ -2887,8 +3026,7 @@ async def show_video_ad_gate(bot, chat_id, prompt_message_id=None,
         # New/Old বাটনের মেসেজটা মুছো না — ওটা থাকবে, ব্যাচের
         # পর নতুন বাটন মেসেজ এলে পুরনোটা তখন মুছে যাবে।
         # আগের কোনো অটো-ডিলিট হিসাব থাকলে শুধু সেটা বাদ দাও।
-        await asyncio.to_thread(
-            forget_pending_deletes, chat_id, [prompt_message_id]
+        queue_forget_pending_deletes( chat_id, [prompt_message_id]
         )
     # এখানে সেশন শুরু হয় না — ভিডিও আসবে অ্যাড খোলার
     # পরেই। প্লে চাপলে /play/<token> পেজ হিট হবে, সেখান
