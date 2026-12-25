@@ -205,6 +205,7 @@ VIDEO_BATCH_SIZE = 20  # একবারে কয়টা ভিডিও আ�
 _watch_sessions = {}
 # chat_id -> New/Old বাটনের মেসেজের id (একটাই থাকবে, পুরনোটা মুছে যায়)
 _watch_buttons_messages = {}
+_buttons_with_expiry = set()  # ব্যাচের মেয়াদে মোছা বাটন মেসেজ
 _watch_start_lock = asyncio.Lock()
 # ▶️ প্লে করুন এখন WebApp বাটন (২০২৬-১২-১২): সাধারণ URL
 # বাটনে চাপ দিলে Telegram "Open Link" বক্সে কাঁচা অ্যাড লিংক
@@ -273,6 +274,17 @@ TURSO_RETRY_SECONDS = 60
 _db_lock = threading.RLock()
 _shared_conn = None
 _shared_is_turso = False
+# ---- স্পিড রাউন্ড-২ (২০২৬-১২-২৫): কানেকশন পুল ----
+# আগে একটাই কানেকশন + একটাই লক ছিল — ২৫০০ ইউজারের সব
+# ডেটাবেস কাজ (ভিডিও রেকর্ড, অটো-ডিলিট, ইউজার লেখা) এক
+# লাইনে দাঁড়িয়ে থাকত, প্রতিটা Turso round-trip-এ সবাই
+# আটকে যেত, কমান্ডে ১৫-২০ সেকেন্ড লাগত। এখন Turso-তে
+# ৪টা কানেকশন পাশাপাশি চলে; প্রতিটা কাজ একটা কানেকশন
+# ধরে (execute+commit একই কানেকশনে) শেষ হলে ছেড়ে দেয়।
+DB_POOL_SIZE = 4
+_db_pool = []          # [{"conn":..., "is_turso":bool, "lock":Lock}]
+_db_pool_lock = threading.Lock()
+_db_pool_rr = 0
 _videos_cache = None      # get_all_videos()-এর সারি, None = ক্যাশ খালি
 _ad_links_cache = None    # get_ad_links()-এর সারি, None = ক্যাশ খালি
 _seen_users = {}          # user_id -> (username, first_name) লেখা হয়ে গেছে
@@ -320,6 +332,11 @@ def _open_connection():
             _turso_unreachable_at = time.time()
             logger.warning("Turso-te jawa jayni (%s) — apatoto file-e cholche", exc)
     conn = sqlite3.connect(DB_PATH, check_same_thread=False)
+    try:
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute("PRAGMA busy_timeout=5000")
+    except Exception:
+        pass
     _ensure_tables(conn)  # ফলব্যাক ফাইলে টেবিল না থাকলে বট ভেঙে পড়বে
     return conn, False
 
@@ -381,20 +398,47 @@ def _create_indexes(conn):
         pass
 
 
-def _get_shared_conn():
-    global _shared_conn, _shared_is_turso
+def _pool_size():
+    return DB_POOL_SIZE if (TURSO_DATABASE_URL and libsql is not None) else 1
+
+
+def _ensure_pool():
+    with _db_pool_lock:
+        while len(_db_pool) < _pool_size():
+            _db_pool.append(
+                {"conn": None, "is_turso": False, "lock": threading.Lock()}
+            )
+        return list(_db_pool)
+
+
+def _acquire_slot():
+    """খালি কানেকশন স্লট নাও (লক ধরে); সব ব্যস্ত থাকলে অপেক্ষা।"""
+    global _db_pool_rr
+    slots = _ensure_pool()
+    with _db_pool_lock:
+        start = _db_pool_rr
+        _db_pool_rr += 1
+    for i in range(len(slots)):
+        slot = slots[(start + i) % len(slots)]
+        if slot["lock"].acquire(blocking=False):
+            return slot
+    slot = slots[start % len(slots)]
+    slot["lock"].acquire()
+    return slot
+
+
+def _slot_conn(slot):
+    """স্লটের কানেকশন দাও; না থাকলে খোলো, Turso ফিরলে আবার যুক্ত হও।"""
     global _turso_unreachable, _turso_unreachable_at
-    if _shared_conn is None:
-        _shared_conn, _shared_is_turso = _open_connection()
+    if slot["conn"] is None:
+        slot["conn"], slot["is_turso"] = _open_connection()
     elif (
-        not _shared_is_turso
+        not slot["is_turso"]
         and _turso_unreachable
         and TURSO_DATABASE_URL
         and libsql is not None
         and time.time() - _turso_unreachable_at >= TURSO_RETRY_SECONDS
     ):
-        # Turso সাময়িকভাবে হারালে (যেমন 502) সারাজীবন ফাইলে আটকে
-        # থাকা যাবে না — ৬০ সেকেন্ড পর আবার যুক্ত হওয়ার চেষ্টা করো।
         _turso_unreachable = False
         try:
             conn = libsql.connect(
@@ -406,24 +450,23 @@ def _get_shared_conn():
             _turso_unreachable_at = time.time()
             logger.warning("Turso ekhono asheni (%s) — file-ei cholche", exc)
         else:
-            _drop_shared_conn()
-            _shared_conn, _shared_is_turso = conn, True
+            _drop_slot_conn(slot)
+            slot["conn"], slot["is_turso"] = conn, True
             _invalidate_videos_cache()
             _invalidate_ad_links_cache()
             globals().__setitem__("_settings_cache", None)
             logger.info("Turso abar jukto hoyeche — sthayi database-e fire gelam")
-    return _shared_conn
+    return slot["conn"]
 
 
-def _drop_shared_conn():
-    global _shared_conn, _shared_is_turso
-    if _shared_conn is not None:
+def _drop_slot_conn(slot):
+    if slot["conn"] is not None:
         try:
-            _shared_conn.close()
+            slot["conn"].close()
         except Exception:
             pass
-    _shared_conn = None
-    _shared_is_turso = False
+    slot["conn"] = None
+    slot["is_turso"] = False
 
 
 def _is_sql_error(exc):
@@ -431,84 +474,92 @@ def _is_sql_error(exc):
     return any(hint in text for hint in _SQL_ERROR_HINTS)
 
 
-def _run_db(method, sql, params):
-    """স্থায়ী কানেকশনে SQL চালাও; কানেকশন ভাঙলে একবার আবার
-    কানেক্ট করে চেষ্টা করো, তাও না হলে ফাইলে ফলব্যাক করো।"""
-    global _shared_conn, _shared_is_turso, _turso_unreachable, _turso_unreachable_at
-    with _db_lock:
-        conn = _get_shared_conn()
+def _run_db_on_slot(slot, method, sql, params):
+    """স্লটের কানেকশনে SQL চালাও; কানেকশন ভাঙলে একবার আবার
+    কানেক্ট করে চেষ্টা করো, তাও না হলে ফাইলে ফলব্যাক করো।
+    স্লটের লক ডাকার আগেই ধরা থাকে।"""
+    global _turso_unreachable, _turso_unreachable_at
+    conn = _slot_conn(slot)
+    try:
+        if params is None:
+            return getattr(conn, method)(sql)
+        return getattr(conn, method)(sql, params)
+    except Exception as exc:
+        if "no such table" in str(exc).lower():
+            try:
+                _ensure_tables(conn)
+                if params is None:
+                    return getattr(conn, method)(sql)
+                return getattr(conn, method)(sql, params)
+            except Exception:
+                raise exc
+        if not slot["is_turso"] or _is_sql_error(exc):
+            raise
+        logger.warning("Turso connection hariye geche (%s) — abar connect korchi", exc)
+        _drop_slot_conn(slot)
         try:
+            conn, is_turso = _open_connection()
+            slot["conn"], slot["is_turso"] = conn, is_turso
             if params is None:
                 return getattr(conn, method)(sql)
             return getattr(conn, method)(sql, params)
-        except Exception as exc:
-            if "no such table" in str(exc).lower():
-                # ফলব্যাক ফাইলে টেবিল না থাকলে বানিয়ে আবার চালাও —
-                # টেবিলের অভাবে বট চুপ করে থাকবে না।
-                try:
-                    _ensure_tables(conn)
-                    if params is None:
-                        return getattr(conn, method)(sql)
-                    return getattr(conn, method)(sql, params)
-                except Exception:
-                    raise exc
-            if not _shared_is_turso or _is_sql_error(exc):
+        except Exception as exc2:
+            if _is_sql_error(exc2):
                 raise
-            logger.warning("Turso connection hariye geche (%s) — abar connect korchi", exc)
-            _drop_shared_conn()
-            # একবার নতুন Turso কানেকশনে আবার চেষ্টা।
-            try:
-                conn, is_turso = _open_connection()
-                _shared_conn, _shared_is_turso = conn, is_turso
-                if params is None:
-                    return getattr(conn, method)(sql)
-                return getattr(conn, method)(sql, params)
-            except Exception as exc2:
-                if _is_sql_error(exc2):
-                    raise
-                logger.warning("Turso-te abar jawa jayni (%s) — file-e cholche", exc2)
-                _turso_unreachable = True
-                _turso_unreachable_at = time.time()
-                _drop_shared_conn()
-                conn = sqlite3.connect(DB_PATH, check_same_thread=False)
-                _shared_conn, _shared_is_turso = conn, False
-                _ensure_tables(conn)
-                _invalidate_videos_cache()
-                _invalidate_ad_links_cache()
-                globals().__setitem__("_settings_cache", None)
-                if params is None:
-                    return getattr(conn, method)(sql)
-                return getattr(conn, method)(sql, params)
+            logger.warning("Turso-te abar jawa jayni (%s) — file-e cholche", exc2)
+            _turso_unreachable = True
+            _turso_unreachable_at = time.time()
+            _drop_slot_conn(slot)
+            conn = sqlite3.connect(DB_PATH, check_same_thread=False)
+            slot["conn"], slot["is_turso"] = conn, False
+            _ensure_tables(conn)
+            _invalidate_videos_cache()
+            _invalidate_ad_links_cache()
+            globals().__setitem__("_settings_cache", None)
+            if params is None:
+                return getattr(conn, method)(sql)
+            return getattr(conn, method)(sql, params)
 
 
 class _SharedConnection:
     """db_connect()-এর ফেরত দেওয়া মোড়ক।
 
-    আসল কানেকশনটা সারাক্ষণ খোলা থাকে বলে close() কিছু করে না —
-    আগের কোডের প্রতিটা conn.close() এখন নিরাপদ no-op।
+    প্রথম কাজে পুল থেকে একটা কানেকশন স্লট ধরে রাখে, যাতে
+    execute+commit একই কানেকশনে হয়; close() করলে স্লট
+    ছেড়ে দেয়। close() না করলেও পরের কাজে আটকাবে না —
+    সব জায়গায় try/finally-তে close() আছেই।
     """
 
+    def __init__(self):
+        self._slot = None
+
+    def _get_slot(self):
+        if self._slot is None:
+            self._slot = _acquire_slot()
+        return self._slot
+
     def execute(self, sql, params=None):
-        return _run_db("execute", sql, params)
+        return _run_db_on_slot(self._get_slot(), "execute", sql, params)
 
     def executemany(self, sql, params):
-        return _run_db("executemany", sql, params)
+        return _run_db_on_slot(self._get_slot(), "executemany", sql, params)
 
     def commit(self):
-        with _db_lock:
-            conn = _get_shared_conn()
-            try:
-                conn.commit()
-            except Exception as exc:
-                if _shared_is_turso and not _is_sql_error(exc):
-                    # পরের কাজে নতুন কানেকশন খুলবে; বট ভাঙবে না।
-                    logger.warning("Turso commit failed (%s) — reconnect hobe", exc)
-                    _drop_shared_conn()
-                    return
-                raise
+        slot = self._get_slot()
+        conn = _slot_conn(slot)
+        try:
+            conn.commit()
+        except Exception as exc:
+            if slot["is_turso"] and not _is_sql_error(exc):
+                logger.warning("Turso commit failed (%s) — reconnect hobe", exc)
+                _drop_slot_conn(slot)
+                return
+            raise
 
     def close(self):
-        pass  # স্থায়ী কানেকশন বন্ধ করা হয় না — এটাই স্পিডের মূল কথা
+        if self._slot is not None:
+            slot, self._slot = self._slot, None
+            slot["lock"].release()
 
 
 def db_connect():
@@ -631,34 +682,91 @@ def init_db():
         conn.close()
 
 
+_track_queue = []
+_track_queue_lock = threading.Lock()
+_track_worker_started = False
+
+
+def _track_worker():
+    """পেছনের থ্রেডে ইউজার লেখো — কমান্ডের জবাব আটকায় না।
+    একসাথে জমা হলে একবারে লেখে (একটাই commit)।"""
+    while True:
+        time.sleep(0.5)
+        with _track_queue_lock:
+            batch = _track_queue[:]
+            del _track_queue[:]
+        if not batch:
+            continue
+        # একই ইউজার বারবার থাকলে শেষটাই রাখো।
+        latest = {}
+        for uid, username, first_name in batch:
+            latest[uid] = (username, first_name)
+        conn = db_connect()
+        try:
+            now = datetime.now().isoformat(timespec="seconds")
+            conn.executemany(
+                "INSERT INTO users (user_id, username, first_name, joined_at) "
+                "VALUES (?, ?, ?, ?) "
+                "ON CONFLICT(user_id) DO UPDATE SET "
+                "username=excluded.username, first_name=excluded.first_name",
+                [
+                    (uid, un, fn, now)
+                    for uid, (un, fn) in latest.items()
+                ],
+            )
+            conn.commit()
+        except Exception as exc:
+            logger.warning("track_user batch failed: %s", exc)
+            # ব্যর্থ হলে seen থেকে সরাও, পরের মেসেজে আবার চেষ্টা হবে।
+            for uid in latest:
+                _seen_users.pop(uid, None)
+        finally:
+            conn.close()
+
+
 def track_user(user):
     if user is None:
         return
     # একই ইউজারকে প্রতিটা মেসেজে আবার ডেটাবেসে লেখার দরকার
-    # নেই — এই রানে একবার লেখা হলেই যথেষ্ট (নাম বদলালে আবার লিখবে)।
+    # নেই — এই রানে একবার লেখা হলেই যথেষ্ট (নাম বদলালে আবার
+    # লিখবে)। লেখাটা পেছনের থ্রেডে হয়, তাই নতুন ইউজার এলেও
+    # কমান্ডের জবাব ডেটাবেসের জন্য অপেক্ষা করে না।
     seen_key = (user.username or "", user.first_name or "")
     if _seen_users.get(user.id) == seen_key:
         return
-    conn = db_connect()
+    _seen_users[user.id] = seen_key
+    global _track_worker_started
+    with _track_queue_lock:
+        _track_queue.append((user.id, seen_key[0], seen_key[1]))
+        if not _track_worker_started:
+            _track_worker_started = True
+            threading.Thread(target=_track_worker, daemon=True).start()
+
+
+def preload_caches():
+    """চালু হওয়ার সময় ক্যাশগুলো ভরে রাখো (পেছনের থ্রেডে) —
+    প্রথম কমান্ডগুলোকে ডেটাবেসের জন্য অপেক্ষা করতে হবে না।
+    আগের ইউজারদের seen তালিকায় তুলে রাখলে restart-এর পর
+    প্রতিটা ইউজারের প্রথম কমান্ডে আবার লেখা লাগে না।"""
     try:
-        conn.execute(
-            "INSERT INTO users (user_id, username, first_name, joined_at) "
-            "VALUES (?, ?, ?, ?) "
-            "ON CONFLICT(user_id) DO UPDATE SET "
-            "username=excluded.username, first_name=excluded.first_name",
-            (
-                user.id,
-                user.username or "",
-                user.first_name or "",
-                datetime.now().isoformat(timespec="seconds"),
-            ),
-        )
-        conn.commit()
-        _seen_users[user.id] = seen_key
+        get_setting("ad_rotation", "0")
+        get_all_videos()
+        get_ad_links()
+        extra_admin_ids(force=True)
+        conn = db_connect()
+        try:
+            rows = conn.execute(
+                "SELECT user_id, username, first_name FROM users"
+            ).fetchall()
+            for uid, username, first_name in rows:
+                _seen_users.setdefault(
+                    uid, (username or "", first_name or "")
+                )
+            logger.info("preload: %s users, caches warm", len(rows))
+        finally:
+            conn.close()
     except Exception as exc:
-        logger.warning("track_user failed: %s", exc)
-    finally:
-        conn.close()
+        logger.warning("preload_caches failed: %s", exc)
 
 
 def get_all_user_ids():
@@ -887,11 +995,10 @@ def flush_pending_views():
         counts[v] = counts.get(v, 0) + 1
     conn = db_connect()
     try:
-        for vid, n in counts.items():
-            conn.execute(
-                "UPDATE videos SET views = views + ? WHERE id = ?",
-                (n, vid),
-            )
+        conn.executemany(
+            "UPDATE videos SET views = views + ? WHERE id = ?",
+            [(n, vid) for vid, n in counts.items()],
+        )
         conn.commit()
     except Exception as exc:
         logger.warning("flush_pending_views failed: %s", exc)
@@ -1838,8 +1945,10 @@ async def send_watch_buttons(bot, chat_id, next_old_batch=1,
     if note:
         text = note + "\n\n" + text
     old_id = _watch_buttons_messages.pop(chat_id, None)
-    if old_id:
-        forget_pending_deletes(chat_id, [old_id])
+    if old_id and old_id not in _buttons_with_expiry:
+        # মেয়াদওয়ালা (আগের ব্যাচের) বাটন এখন মোছা হবে না —
+        # ওটা ওই ব্যাচের ৫ মিনিট শেষেই মুছবে, ভিডিওগুলোর সাথে।
+        await asyncio.to_thread(forget_pending_deletes, chat_id, [old_id])
         try:
             await bot.delete_message(chat_id=chat_id, message_id=old_id)
         except Exception:
@@ -1850,6 +1959,7 @@ async def send_watch_buttons(bot, chat_id, next_old_batch=1,
     )
     _watch_buttons_messages[chat_id] = message.message_id
     if delete_at is not None:
+        _buttons_with_expiry.add(message.message_id)
         await asyncio.to_thread(record_pending_deletes, chat_id, [message.message_id], delete_at)
         _schedule_delayed_delete(
             bot, chat_id, [message.message_id], delete_at
@@ -1888,6 +1998,7 @@ async def show_video_play_prompt(send_func):
 PENDING_DELETE_SWEEP_SECONDS = 15
 _album_send_semaphore = None  # একসাথে বেশি অ্যালবাম পাঠালে flood হয়
 _delete_claimed = set()  # একই কপি দুইবার মোছার চেষ্টা বন্ধ
+_delete_db_claimed = set()  # sweeper একবারে হিসাব থেকে সরিয়েছে
 
 
 def record_pending_deletes(chat_id, message_ids, delete_at):
@@ -2002,9 +2113,12 @@ async def _delete_one_chat_message(bot, chat_id, message_id):
     if claim in _delete_claimed:
         return True
     _delete_claimed.add(claim)
-    # আগে হিসাব থেকে সরিয়ে "দাবি" করো — সেশন আর sweeper একই
-    # মেসেজ একসাথে মোছার চেষ্টা করলে একটা 400 খায়, সেটা বন্ধ হবে।
-    await asyncio.to_thread(forget_pending_deletes, chat_id, [message_id])
+    # হিসাব থেকে সরানো (claim) sweeper একবারে সবগুলোর জন্য
+    # করে; এখানে শুধু তখনই আলাদা করে মোছা হয় যখন সরাসরি
+    # ডাকা হয় (সেশনের মেয়াদ শেষে)। claim আগেই হয়ে থাকলে
+    # ডেটাবেসে আর যাওয়ার দরকার নেই।
+    if claim not in _delete_db_claimed:
+        await asyncio.to_thread(forget_pending_deletes, chat_id, [message_id])
     try:
         await bot.delete_message(chat_id=chat_id, message_id=message_id)
     except Exception as exc:
@@ -2013,6 +2127,7 @@ async def _delete_one_chat_message(bot, chat_id, message_id):
         logger.warning("Watch message delete failed chat=%s msg=%s: %s", chat_id, message_id, exc)
         # সাময়িক সমস্যা হলে ১ মিনিট পর আবার চেষ্টার জন্য ফিরিয়ে রাখো।
         _delete_claimed.discard(claim)
+        _delete_db_claimed.discard(claim)
         await asyncio.to_thread(
             record_pending_deletes, chat_id, [message_id], time.time() + 60
         )
@@ -2033,7 +2148,30 @@ async def sweep_pending_deletes(bot, now=None):
     due = await asyncio.to_thread(get_due_pending_deletes, now)
     if due:
         logger.info("pending_deletes sweep: %s due", len(due))
-    sem = asyncio.Semaphore(10)
+        # সবগুলোর হিসাব একবারে (একটাই DB লেখা) সরিয়ে দাবি
+        # করো — আগে প্রতিটার জন্য আলাদা লেখা হতো, অনেক ইউজারের
+        # কপি একসাথে মেয়াদ শেষ হলে ওই লাইনেই সব আটকে যেত।
+        def _bulk_claim():
+            conn = db_connect()
+            try:
+                for i in range(0, len(due), 100):
+                    chunk = due[i:i + 100]
+                    marks = ",".join("(?, ?)" for _ in chunk)
+                    flat = [v for row in chunk for v in row]
+                    conn.execute(
+                        "DELETE FROM pending_deletes WHERE "
+                        f"(chat_id, message_id) IN ({marks})",
+                        flat,
+                    )
+                conn.commit()
+            finally:
+                conn.close()
+        try:
+            await asyncio.to_thread(_bulk_claim)
+            _delete_db_claimed.update((c, m) for c, m in due)
+        except Exception as exc:
+            logger.warning("bulk pending claim failed: %s", exc)
+    sem = asyncio.Semaphore(20)
 
     async def _one(chat_id, message_id):
         async with sem:
@@ -2096,6 +2234,7 @@ async def _post_init(application):
     application.bot_data["pending_delete_sweeper"] = asyncio.create_task(
         _pending_delete_sweeper(application.bot)
     )
+    threading.Thread(target=preload_caches, daemon=True).start()
 
 
 async def _send_all_watch_videos(bot, chat_id, message_ids=None,
@@ -2155,7 +2294,7 @@ async def _send_all_watch_videos(bot, chat_id, message_ids=None,
                 ]
                 global _album_send_semaphore
                 if _album_send_semaphore is None:
-                    _album_send_semaphore = asyncio.Semaphore(4)
+                    _album_send_semaphore = asyncio.Semaphore(6)
                 messages = None
                 for _attempt in range(3):
                     try:
@@ -2307,7 +2446,10 @@ async def _run_video_watch_session(
             await asyncio.sleep(get_auto_remove_seconds())
         completed_normally = True
     except asyncio.CancelledError:
-        await _delete_chat_messages(bot, chat_id, message_ids)
+        # বাতিল হলেও কপি এখনই মোছা হবে না — প্রতিটা ব্যাচ
+        # নিজের ৫ মিনিট শেষেই মুছবে (pending_deletes-এর
+        # হিসাব + delayed timer দুটোই আছে)। New/Old চাপলে
+        # আগের ব্যাচের ভিডিও সাথে সাথে মুছে যাবে না।
         raise
     except Exception as exc:
         logger.warning("Video watch session failed: %s", exc)
@@ -2325,15 +2467,16 @@ async def _run_video_watch_session(
             pass
         await asyncio.sleep(min(10, get_auto_remove_seconds()))
     finally:
-        current = _watch_sessions.get(chat_id)
-        if current and current.get("token") == token:
+        sessions = _watch_sessions.get(chat_id) or {}
+        sessions.pop(token, None)
+        if not sessions:
             _watch_sessions.pop(chat_id, None)
+        if completed_normally:
+            # শুধু এই ব্যাচের কপিই মোছো, নিজের মেয়াদ শেষে।
             await _delete_chat_messages(bot, chat_id, message_ids)
-            # মেয়াদ শেষে কপি+বাটন মুছে গেলে হোমে ফেরত যাও —
-            # শুধু এই সেশনটাই এখনো চলমান থাকলে (নতুন New/Old
-            # চাপে বাতিল হলে নয়) আর একবারই। প্রাইভেট চ্যাটে
-            # chat_id-ই user_id, তাই অ্যাডমিন বাটনও ঠিক আসবে।
-            if completed_normally and chat_id > 0:
+            # হোম মেসেজ শুধু তখনই, যখন আর কোনো ব্যাচ চলছে না —
+            # অন্য ব্যাচের ভিডিও থাকা অবস্থায় হোম পাঠানো হবে না।
+            if chat_id > 0 and not _watch_sessions.get(chat_id):
                 if _watch_buttons_messages.get(chat_id) in message_ids:
                     _watch_buttons_messages.pop(chat_id, None)
                 try:
@@ -2353,30 +2496,12 @@ async def start_video_watch_session(
     bot, chat_id, prompt_message_id=None, delay_seconds=0,
     batch_index=0
 ):
-    """এক ব্যাচ ভিডিও পাঠানোর সেশন শুরু করো; আগেরটা থাকলে বন্ধ।"""
-    async with _watch_start_lock:
-        return await _start_video_watch_session_locked(
-            bot, chat_id, prompt_message_id, delay_seconds, batch_index
-        )
+    """এক ব্যাচ ভিডিও পাঠানোর সেশন শুরু করো।
 
-
-async def _start_video_watch_session_locked(
-    bot, chat_id, prompt_message_id=None, delay_seconds=0,
-    batch_index=0
-):
-    old = _watch_sessions.pop(chat_id, None)
-    if old:
-        old_task = old.get("task")
-        if old_task and not old_task.done():
-            old_task.cancel()
-            try:
-                await asyncio.wait_for(
-                    asyncio.shield(old_task), timeout=5
-                )
-            except (asyncio.CancelledError, asyncio.TimeoutError):
-                pass
-            except Exception:
-                pass
+    আগের ব্যাচ থাকলেও সেটা বাতিল/মোছা হয় না — প্রতিটা
+    ব্যাচ নিজের ৫ মিনিট শেষে নিজেই মুছবে। New/Old চাপলে
+    আগের ২০টা ভিডিও থেকে যাবে, নতুন ২০টা তার নিচে আসবে।
+    """
     token = uuid.uuid4().hex
     task = asyncio.create_task(
         _run_video_watch_session(
@@ -2384,7 +2509,7 @@ async def _start_video_watch_session_locked(
             batch_index,
         )
     )
-    _watch_sessions[chat_id] = {"task": task, "token": token}
+    _watch_sessions.setdefault(chat_id, {})[token] = task
     return task
 
 
@@ -2614,7 +2739,9 @@ async def show_video_ad_gate(bot, chat_id, prompt_message_id=None,
         # New/Old বাটনের মেসেজটা মুছো না — ওটা থাকবে, ব্যাচের
         # পর নতুন বাটন মেসেজ এলে পুরনোটা তখন মুছে যাবে।
         # আগের কোনো অটো-ডিলিট হিসাব থাকলে শুধু সেটা বাদ দাও।
-        forget_pending_deletes(chat_id, [prompt_message_id])
+        await asyncio.to_thread(
+            forget_pending_deletes, chat_id, [prompt_message_id]
+        )
     # এখানে সেশন শুরু হয় না — ভিডিও আসবে অ্যাড খোলার
     # পরেই। প্লে চাপলে /play/<token> পেজ হিট হবে, সেখান
     # থেকে handle_play_token সেশন শুরু করবে।
@@ -3721,7 +3848,20 @@ def main():
         .post_init(_post_init)
         .build()
     )
-    application.add_handler(CommandHandler("start", start))
+    def _timed(name, func):
+        async def _wrap(update, context):
+            _t0 = time.time()
+            try:
+                return await func(update, context)
+            finally:
+                _dt = time.time() - _t0
+                if _dt > 2:
+                    logger.warning(
+                        "slow handler %s: %.1fs", name, _dt
+                    )
+        return _wrap
+
+    application.add_handler(CommandHandler("start", _timed("start", start)))
     application.add_handler(CommandHandler("stats", cmd_stats))
     application.add_handler(CommandHandler("broadcast", cmd_broadcast))
     application.add_handler(CommandHandler("users", cmd_users))
@@ -3733,7 +3873,7 @@ def main():
     application.add_handler(CommandHandler("videos", cmd_videos))
     application.add_handler(CommandHandler("backup", cmd_backup))
     application.add_handler(CommandHandler("importvideos", cmd_importvideos))
-    application.add_handler(CallbackQueryHandler(handle_callback))
+    application.add_handler(CallbackQueryHandler(_timed("callback", handle_callback)))
     # অ্যাডমিনের ভিডিও আপলোড (সরাসরি ভিডিও বা ফাইল হিসেবে পাঠানো ভিডিও)।
     application.add_handler(
         MessageHandler(
@@ -3754,7 +3894,9 @@ def main():
         logger.warning("handler error: %s", context.error)
     application.add_error_handler(_on_error)
     application.add_handler(
-        MessageHandler(filters.TEXT & ~filters.COMMAND, handle_text)
+        MessageHandler(
+            filters.TEXT & ~filters.COMMAND, _timed("text", handle_text)
+        )
     )
     logger.info("%s cholche...", BOT_NAME)
     application.run_polling()
