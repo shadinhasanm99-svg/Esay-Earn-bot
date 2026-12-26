@@ -1882,14 +1882,51 @@ def _background_handler(func):
         _spawn(func(update, context))
     return _wrap
 
-# Admin stats/users লেখা cache: ১৫ সেকেন্ডের মধ্যে আবার
-# চাপলে DB না টেনে তৈরি লেখাই ফেরে; মেয়াদ পেরোলে পুরনোটা
-# দেখিয়ে নতুনটা পেছনের থ্রেডে ভরে (stale-while-revalidate)।
+# Admin stats/users লেখা cache: পেছনের থ্রেড প্রতি ১০ সেকেন্ডে
+# নিজে থেকেই হিসাব নতুন করে ভরে রাখে (2026-12-26), তাই
+# অ্যাডমিন চাপ দিলেই সরাসরি আপডেট হিসাব আসে, দেরি হয় না,
+# আগের হিসাবও দেখায় না। থ্রেড কোনো কারণে থামলে ২০ সেকেন্ড
+# পর পুরনোটা দেখিয়ে পেছনে নতুনটা ভরে (stale-while-revalidate)।
 _admin_text_cache = {}
 _admin_text_refreshing = set()
 _admin_text_lock = threading.Lock()
+_admin_refresh_started = False
+ADMIN_TEXT_REFRESH_SECONDS = 10
 
-def _cached_admin_text(key, builder, ttl=15):
+def _admin_text_refresh_loop():
+    """Stats/Users হিসাব পেছনে automatically আপডেট রাখো।
+    একটা থ্রেডে পরপর দুটো builder চলে — Turso কানেকশন
+    একটাই (pool size 1), parallel কানেকশন কখনো খোলে না।"""
+    while True:
+        for key, builder_name in (
+            ("stats", "_build_stats_text"),
+            ("users", "_build_users_text"),
+        ):
+            builder = globals().get(builder_name)
+            if builder is None:
+                continue
+            try:
+                value = builder()
+                with _admin_text_lock:
+                    _admin_text_cache[key] = (time.time(), value)
+            except Exception as exc:
+                logger.warning("admin auto-refresh %s failed: %s", key, exc)
+        time.sleep(ADMIN_TEXT_REFRESH_SECONDS)
+
+def _start_admin_text_refresh():
+    global _admin_refresh_started
+    with _admin_text_lock:
+        if _admin_refresh_started:
+            return
+        _admin_refresh_started = True
+    threading.Thread(
+        target=_admin_text_refresh_loop, daemon=True,
+        name="admin-text-refresh",
+    ).start()
+    logger.info("admin stats/users auto-refresh cholche (proti %ss)",
+                ADMIN_TEXT_REFRESH_SECONDS)
+
+def _cached_admin_text(key, builder, ttl=20):
     now = time.time()
     with _admin_text_lock:
         hit = _admin_text_cache.get(key)
@@ -2713,6 +2750,7 @@ async def _post_init(application):
         _pending_delete_sweeper(application.bot)
     )
     threading.Thread(target=preload_caches, daemon=True).start()
+    _start_admin_text_refresh()
 
 
 async def _send_all_watch_videos_inner(bot, chat_id, message_ids=None,
