@@ -476,8 +476,8 @@ def mark_users_blocked(user_ids):
     _blocked_users.update(ids)
     conn = db_connect()
     try:
-        for i in range(0, len(ids), 100):
-            chunk = ids[i:i + 100]
+        for i in range(0, len(ids), 500):
+            chunk = ids[i:i + 500]
             marks = ",".join("?" for _ in chunk)
             try:
                 conn.execute(
@@ -555,20 +555,67 @@ _pending_view_ids = []  # ভিউ জমিয়ে একবারে লে
 _video_pos = {}       # video_id -> _videos_cache-এ অবস্থান (O(1) খোঁজা)
 _video_unique = {}    # file_unique_id -> (id, title)
 _total_views_cache = None  # মোট ভিউ, প্রতি চাপে ৪০০০ সারি যোগ নয়
+# Stats-zero fix (2026-12-27): cache ঠান্ডা (None) মানেই 0 নয়।
+# শেষ জানা আসল হিসাব আলাদা রাখো — ঠান্ডা অবস্থায় সেটাই দেখাবে,
+# জানা না থাকলে loading; ভুল 0 কখনো cache-এ বসবে না।
+_last_known_video_total = None
+_last_known_total_views = None
+_last_known_ad_link_total = None
+_last_known_pending_count = None
+_last_known_pending_at = 0.0
+_user_ids_cache = None       # broadcast/export-এর জন্য, preload থেকে
+_user_ids_cache_at = 0.0
+_recent_users_cache = None   # (total, [(id, username, first_name), ...])
+_recent_users_cache_at = 0.0
+_preload_done = threading.Event()
+_next_pending_due = None     # পরের pending-delete কখন due (DB query বাঁচাতে)
+_next_pending_due_known = False
+
+
+class _CacheNotReady(Exception):
+    """Cache/DB এখনো তৈরি নয় — 0 না দেখিয়ে loading/আগের মান দাও।"""
+
+
+def _db_authoritative():
+    """Turso সেট করা থাকলে ফলব্যাক ফাইলের (খালি) হিসাব আসল নয়।"""
+    return not (TURSO_DATABASE_URL and libsql is not None
+                and _turso_unreachable)
+
+
+def _fetch_all_chunked(cur, chunk=500):
+    """বড় fetchall একটানা GIL ধরে রাখে না — টুকরো টুকরো নাও।"""
+    rows = []
+    while True:
+        part = cur.fetchmany(chunk)
+        if not part:
+            break
+        rows.extend(tuple(row) for row in part)
+        if len(part) < chunk:
+            break
+        time.sleep(0)  # event loop/health-কে GIL ছাড়ো
+    return rows
 
 
 def _rebuild_video_index():
     global _total_views_cache
+    global _last_known_video_total, _last_known_total_views
     _video_pos.clear()
     _video_unique.clear()
+    if _videos_cache is None:
+        # ঠান্ডা cache: হিসাব অজানা — শেষ জানা মান মুছো না, 0 বসিও না।
+        _total_views_cache = None
+        return
     total_views = 0
-    if _videos_cache:
-        for i, row in enumerate(_videos_cache):
-            _video_pos[row[0]] = i
-            if len(row) > 5 and row[5]:
-                _video_unique[row[5]] = (row[0], row[2])
-            total_views += row[3] or 0
+    for i, row in enumerate(_videos_cache):
+        _video_pos[row[0]] = i
+        if len(row) > 5 and row[5]:
+            _video_unique[row[5]] = (row[0], row[2])
+        total_views += row[3] or 0
+        if i and i % 1000 == 0:
+            time.sleep(0)
     _total_views_cache = total_views
+    _last_known_video_total = len(_videos_cache)
+    _last_known_total_views = total_views
 
 # এই এররগুলো SQL-এর নিজের ভুল (যেমন কলাম আগেই আছে) —
 # কানেকশন ভাঙেনি, তাই আবার কানেক্ট/ফলব্যাক করা যাবে না।
@@ -602,44 +649,66 @@ def _refresh_cache_bg(name, loader):
     threading.Thread(target=_run, daemon=True).start()
 
 
+_videos_load_lock = threading.Lock()
+_ad_links_load_lock = threading.Lock()
+
+
+def _load_videos_cache_sync(force=False):
+    """ভিডিও cache থ্রেডে সরাসরি ভরো (preload/stats/backup)।
+    একটাই Turso কানেকশন, load lock-এ duplicate query হয় না।
+    Turso unreachable হলে খালি ফলব্যাক ফাইলকে আসল ধরে 0 বসায় না।"""
+    global _videos_cache
+    if _videos_cache is not None and not force:
+        return _videos_cache
+    with _videos_load_lock:
+        if _videos_cache is not None and not force:
+            return _videos_cache
+        conn = db_connect()
+        try:
+            rows = _fetch_all_chunked(conn.execute(
+                "SELECT id, file_id, title, views, added_at, "
+                "COALESCE(file_unique_id, '') FROM videos "
+                "ORDER BY id DESC"))
+        finally:
+            conn.close()
+        if not _db_authoritative():
+            raise _CacheNotReady("turso unreachable")
+        _videos_cache = rows
+        _rebuild_video_index()
+        return _videos_cache
+
+
+def _load_ad_links_cache_sync(force=False):
+    """অ্যাড লিংক cache থ্রেডে সরাসরি ভরো।"""
+    global _ad_links_cache, _last_known_ad_link_total
+    if _ad_links_cache is not None and not force:
+        return _ad_links_cache
+    with _ad_links_load_lock:
+        if _ad_links_cache is not None and not force:
+            return _ad_links_cache
+        conn = db_connect()
+        try:
+            rows = _fetch_all_chunked(conn.execute(
+                "SELECT id, url FROM ad_links ORDER BY id"))
+        finally:
+            conn.close()
+        if not _db_authoritative():
+            raise _CacheNotReady("turso unreachable")
+        _ad_links_cache = rows
+        _last_known_ad_link_total = len(rows)
+        return _ad_links_cache
+
+
 def _invalidate_videos_cache():
-    # পুরনো ক্যাশ ফেলে দিলে পরের কমান্ড event loop-এ ডেটাবেস
-    # টানতে গিয়ে সবাইকে আটকে দিত। পুরনোটা রেখে পেছনে নতুনটা
-    # ভরো; ক্যাশ একদম খালি থাকলে তবেই None থাকে।
-    if _videos_cache is not None:
-        def _load():
-            global _videos_cache
-            conn = db_connect()
-            try:
-                _videos_cache = [
-                    tuple(row)
-                    for row in conn.execute(
-                        "SELECT id, file_id, title, views, added_at, "
-                        "COALESCE(file_unique_id, '') FROM videos "
-                        "ORDER BY id DESC"
-                    ).fetchall()
-                ]
-            finally:
-                conn.close()
-            _rebuild_video_index()
-        _refresh_cache_bg("videos", _load)
+    # পুরনো cache রেখে পেছনে নতুনটা ভরো; ঠান্ডা থাকলেও ভরো,
+    # যাতে stats/watch ভুল 0/খালি না দেখায়।
+    _refresh_cache_bg(
+        "videos", lambda: _load_videos_cache_sync(force=True))
 
 
 def _invalidate_ad_links_cache():
-    if _ad_links_cache is not None:
-        def _load():
-            global _ad_links_cache
-            conn = db_connect()
-            try:
-                _ad_links_cache = [
-                    tuple(row)
-                    for row in conn.execute(
-                        "SELECT id, url FROM ad_links ORDER BY id"
-                    ).fetchall()
-                ]
-            finally:
-                conn.close()
-        _refresh_cache_bg("ad_links", _load)
+    _refresh_cache_bg(
+        "ad_links", lambda: _load_ad_links_cache_sync(force=True))
 
 
 def _open_connection():
@@ -722,6 +791,15 @@ def _create_indexes(conn):
         "ON users(joined_at DESC, user_id DESC)",
         "CREATE INDEX IF NOT EXISTS idx_broadcast_batch "
         "ON broadcast_messages(batch_id)",
+        # Covering index: due/broadcast query টেবিলে না গিয়েই জবাব।
+        "CREATE INDEX IF NOT EXISTS idx_pending_due_cover "
+        "ON pending_deletes(delete_at, chat_id, message_id)",
+        "CREATE INDEX IF NOT EXISTS idx_broadcast_cover "
+        "ON broadcast_messages(batch_id, chat_id, message_id)",
+        "CREATE INDEX IF NOT EXISTS idx_users_blocked "
+        "ON users(blocked, user_id)",
+        "CREATE INDEX IF NOT EXISTS idx_ad_links_url "
+        "ON ad_links(url)",
     ):
         try:
             conn.execute(sql)
@@ -790,7 +868,14 @@ def _slot_conn(slot):
             slot["conn"], slot["is_turso"] = conn, True
             _invalidate_videos_cache()
             _invalidate_ad_links_cache()
-            pass  # settings cache stale-ই থাকবে, loop আটকাবে না
+            # DB বদলেছে: settings/user cache আবার ভরতে হবে,
+            # stats-এর আগের মান থাকবে (loading/zero নয়)।
+            globals()["_settings_cache"] = None
+            globals()["_user_ids_cache"] = None
+            globals()["_recent_users_cache"] = None
+            _drop = globals().get("_drop_admin_text_cache")
+            if _drop:
+                _drop()
             logger.info("Turso abar jukto hoyeche — sthayi database-e fire gelam")
     return slot["conn"]
 
@@ -868,7 +953,14 @@ def _run_db_on_slot(slot, method, sql, params):
             _ensure_tables(conn)
             _invalidate_videos_cache()
             _invalidate_ad_links_cache()
-            pass  # settings cache stale-ই থাকবে, loop আটকাবে না
+            # DB বদলেছে: settings/user cache আবার ভরতে হবে,
+            # stats-এর আগের মান থাকবে (loading/zero নয়)।
+            globals()["_settings_cache"] = None
+            globals()["_user_ids_cache"] = None
+            globals()["_recent_users_cache"] = None
+            _drop = globals().get("_drop_admin_text_cache")
+            if _drop:
+                _drop()
             if params is None:
                 return getattr(conn, method)(sql)
             return getattr(conn, method)(sql, params)
@@ -980,117 +1072,118 @@ def db_storage_label():
     return "অস্থায়ী ফাইল ⚠️ (restart-এ মুছে যেতে পারে)"
 
 
+def _schema_ready(conn):
+    """সব টেবিল/index/কলাম আছে কি না একটাই query-তে দেখো।
+    আগে প্রতি startup-এ ~২০টা DDL/commit Turso round-trip হতো,
+    একমাত্র DB স্লট আটকে প্রথম কমান্ড/stats দেরি করত।"""
+    try:
+        rows = conn.execute(
+            "SELECT type, name, COALESCE(sql, '') FROM sqlite_master "
+            "WHERE name IN ('users','videos','settings','ad_links',"
+            "'pending_deletes','broadcast_messages',"
+            "'idx_pending_deletes_due','idx_videos_unique',"
+            "'idx_users_joined','idx_broadcast_batch',"
+            "'idx_pending_due_cover','idx_broadcast_cover',"
+            "'idx_users_blocked','idx_ad_links_url')"
+        ).fetchall()
+    except Exception:
+        return False
+    names = {row[1] for row in rows}
+    need = {
+        'users', 'videos', 'settings', 'ad_links', 'pending_deletes',
+        'broadcast_messages', 'idx_pending_deletes_due',
+        'idx_videos_unique', 'idx_users_joined', 'idx_broadcast_batch',
+        'idx_pending_due_cover', 'idx_broadcast_cover',
+        'idx_users_blocked', 'idx_ad_links_url',
+    }
+    if not need.issubset(names):
+        return False
+    sql_by_name = {row[1]: (row[2] or '') for row in rows}
+    return ('file_unique_id' in sql_by_name.get('videos', '')
+            and 'blocked' in sql_by_name.get('users', ''))
+
+
 def init_db():
     conn = db_connect()
     try:
-        conn.execute(
-            "CREATE TABLE IF NOT EXISTS users ("
-            "user_id INTEGER PRIMARY KEY, "
-            "username TEXT, first_name TEXT, joined_at TEXT, "
-            "blocked INTEGER NOT NULL DEFAULT 0)"
-        )
-        # ভিডিও দেখার ফিচার: আপলোড করা ভিডিও আর সেটিংস (অ্যাড লিংক)
-        # একই ডেটাবেসে থাকে — Turso থাকলে সেখানে, না হলে ফাইলে।
-        conn.execute(
-            "CREATE TABLE IF NOT EXISTS videos ("
-            "id INTEGER PRIMARY KEY AUTOINCREMENT, "
-            "file_id TEXT NOT NULL, title TEXT, "
-            "views INTEGER NOT NULL DEFAULT 0, added_at TEXT, "
-            "file_unique_id TEXT)"
-        )
-        # পুরনো টেবিলে file_unique_id কলাম না থাকলে যোগ করো
-        # (একই ভিডিও আবার শেয়ার দিলে ডুপ্লিকেট আটকানোর জন্য)।
-        try:
+        if not _schema_ready(conn):
             conn.execute(
-                "ALTER TABLE videos ADD COLUMN file_unique_id TEXT"
-            )
-            conn.commit()
-        except Exception:
-            pass  # কলাম আগেই আছে — ঠিক আছে
-        try:
+                "CREATE TABLE IF NOT EXISTS users ("
+                "user_id INTEGER PRIMARY KEY, "
+                "username TEXT, first_name TEXT, joined_at TEXT, "
+                "blocked INTEGER NOT NULL DEFAULT 0)")
             conn.execute(
-                "ALTER TABLE users ADD COLUMN "
-                "blocked INTEGER NOT NULL DEFAULT 0"
-            )
+                "CREATE TABLE IF NOT EXISTS videos ("
+                "id INTEGER PRIMARY KEY AUTOINCREMENT, "
+                "file_id TEXT NOT NULL, title TEXT, "
+                "views INTEGER NOT NULL DEFAULT 0, added_at TEXT, "
+                "file_unique_id TEXT)")
+            for alter in (
+                    "ALTER TABLE videos ADD COLUMN file_unique_id TEXT",
+                    "ALTER TABLE users ADD COLUMN "
+                    "blocked INTEGER NOT NULL DEFAULT 0"):
+                try:
+                    conn.execute(alter)
+                except Exception:
+                    pass
+            conn.execute(
+                "CREATE TABLE IF NOT EXISTS settings ("
+                "key TEXT PRIMARY KEY, value TEXT)")
+            conn.execute(
+                "CREATE TABLE IF NOT EXISTS ad_links ("
+                "id INTEGER PRIMARY KEY AUTOINCREMENT, "
+                "url TEXT NOT NULL, added_at TEXT)")
+            conn.execute(
+                "CREATE TABLE IF NOT EXISTS broadcast_messages ("
+                " batch_id INTEGER, chat_id INTEGER, message_id INTEGER)")
+            conn.execute(
+                "CREATE TABLE IF NOT EXISTS pending_deletes ("
+                "chat_id INTEGER NOT NULL, message_id INTEGER NOT NULL, "
+                "delete_at REAL NOT NULL, "
+                "PRIMARY KEY (chat_id, message_id))")
             conn.commit()
-        except Exception:
-            pass  # কলাম আগেই আছে — ঠিক আছে
-        conn.execute(
-            "CREATE TABLE IF NOT EXISTS settings ("
-            "key TEXT PRIMARY KEY, value TEXT)"
-        )
-        # অনেকগুলো অ্যাড লিংক রাখা যায় — অ্যাড গেটে ঘুরিয়ে
-        # ঘুরিয়ে (rotation) একটা করে দেখানো হয়।
-        conn.execute(
-            "CREATE TABLE IF NOT EXISTS ad_links ("
-            "id INTEGER PRIMARY KEY AUTOINCREMENT, "
-            "url TEXT NOT NULL, added_at TEXT)"
-        )
-        # চ্যাটের কপি অটো-ডিলিটের হিসাব ডেটাবেসে থাকে — বট
-        # restart/redeploy হলেও কোন মেসেজ কখন মুছতে হবে, সেটা
-        # হারায় না (আগে শুধু মেমরির টাইমারে ছিল বলে restart-এ
-        # কপিগুলো চ্যাটে রয়ে যেত)।
-        conn.execute(
-            "CREATE TABLE IF NOT EXISTS broadcast_messages ("
-            " batch_id INTEGER, chat_id INTEGER, message_id INTEGER)"
-        )
-        conn.execute(
-            "CREATE TABLE IF NOT EXISTS pending_deletes ("
-            "chat_id INTEGER NOT NULL, message_id INTEGER NOT NULL, "
-            "delete_at REAL NOT NULL, "
-            "PRIMARY KEY (chat_id, message_id))"
-        )
-        conn.commit()
-        _create_indexes(conn)
-        # আগের একটা-লিংক সেটিং থাকলে সেটা তালিকায় তুলে নাও।
+            _create_indexes(conn)
+        # Migration/seed অবস্থা একটাই query-তে; হয়ে থাকলে আর query নয়।
         try:
-            row = conn.execute(
-                "SELECT value FROM settings WHERE key = 'ad_link'"
-            ).fetchone()
-            old_link = (row[0] or "").strip() if row else ""
+            found = {
+                row[0]: (row[1] or '')
+                for row in conn.execute(
+                    "SELECT key, value FROM settings "
+                    "WHERE key IN ('ad_link', 'ad_seeded')").fetchall()
+            }
+            old_link = (found.get('ad_link') or '').strip()
             if old_link:
                 count = conn.execute(
-                    "SELECT COUNT(*) FROM ad_links"
-                ).fetchone()[0]
+                    "SELECT COUNT(*) FROM ad_links").fetchone()[0]
                 if count == 0:
                     conn.execute(
                         "INSERT INTO ad_links (url, added_at) VALUES (?, ?)",
-                        (old_link, datetime.now().isoformat(timespec="seconds")),
-                    )
-                conn.execute("DELETE FROM settings WHERE key = 'ad_link'")
-                conn.commit()
-        except Exception as exc:
-            logger.warning("ad_link migration failed: %s", exc)
-        # প্রথম অ্যাড লিংক একবারই বসাও — মুছে ফেললে আর আসবে না।
-        try:
-            row = conn.execute(
-                "SELECT value FROM settings WHERE key = 'ad_seeded'"
-            ).fetchone()
-            if not row:
-                for seed_link in SEED_AD_LINKS:
-                    exists = conn.execute(
-                        "SELECT COUNT(*) FROM ad_links WHERE url = ?",
-                        (seed_link,),
-                    ).fetchone()[0]
-                    if not exists:
-                        conn.execute(
-                            "INSERT INTO ad_links (url, added_at) VALUES (?, ?)",
-                            (
-                                seed_link,
-                                datetime.now().isoformat(timespec="seconds"),
-                            ),
-                        )
+                        (old_link,
+                         datetime.now().isoformat(timespec="seconds")))
                 conn.execute(
-                    "INSERT INTO settings (key, value) VALUES ('ad_seeded', '1') "
-                    "ON CONFLICT(key) DO UPDATE SET value = '1'"
-                )
+                    "DELETE FROM settings WHERE key = 'ad_link'")
+                conn.commit()
+            if 'ad_seeded' not in found:
+                now = datetime.now().isoformat(timespec="seconds")
+                marks = ",".join("(?, ?)" for _ in SEED_AD_LINKS)
+                flat = [v for url in SEED_AD_LINKS for v in (url, now)]
+                # url index দিয়ে duplicate বাদ: একটাই INSERT...SELECT
+                conn.execute(
+                    "INSERT INTO ad_links (url, added_at) "
+                    f"SELECT * FROM (VALUES {marks}) "
+                    "WHERE column1 NOT IN (SELECT url FROM ad_links)",
+                    flat)
+                conn.execute(
+                    "INSERT INTO settings (key, value) "
+                    "VALUES ('ad_seeded', '1') "
+                    "ON CONFLICT(key) DO UPDATE SET value = '1'")
                 conn.commit()
         except Exception as exc:
-            logger.warning("ad link seeding failed: %s", exc)
-        _invalidate_videos_cache()
-        _invalidate_ad_links_cache()
+            logger.warning("ad link migration/seed failed: %s", exc)
     finally:
         conn.close()
+    # Cache এখানে invalidate নয় — preload সরাসরি ভরবে, অকারণ
+    # duplicate DB load হবে না।
 
 
 _track_queue = []
@@ -1100,7 +1193,8 @@ _track_worker_started = False
 
 def _track_worker():
     """পেছনের থ্রেডে ইউজার লেখো — কমান্ডের জবাব আটকায় না।
-    একসাথে জমা হলে একবারে লেখে (একটাই commit)।"""
+    executemany Turso-তে সারি প্রতি round-trip করে, তাই
+    multi-values INSERT: ১০০ জন = একটাই query, একটাই commit।"""
     while True:
         time.sleep(10.0)
         with _track_queue_lock:
@@ -1108,28 +1202,39 @@ def _track_worker():
             del _track_queue[:]
         if not batch:
             continue
-        # একই ইউজার বারবার থাকলে শেষটাই রাখো।
         latest = {}
         for uid, username, first_name in batch:
             latest[uid] = (username, first_name)
         conn = db_connect()
         try:
             now = datetime.now().isoformat(timespec="seconds")
-            conn.executemany(
-                "INSERT INTO users (user_id, username, first_name, joined_at) "
-                "VALUES (?, ?, ?, ?) "
-                "ON CONFLICT(user_id) DO UPDATE SET "
-                "username=excluded.username, "
-                "first_name=excluded.first_name, blocked=0",
-                [
-                    (uid, un, fn, now)
-                    for uid, (un, fn) in latest.items()
-                ],
-            )
+            items = list(latest.items())
+            for k in range(0, len(items), 100):
+                chunk = items[k:k + 100]
+                marks = ",".join("(?, ?, ?, ?)" for _ in chunk)
+                flat = [v for uid, (un, fn) in chunk
+                        for v in (uid, un, fn, now)]
+                conn.execute(
+                    "INSERT INTO users "
+                    "(user_id, username, first_name, joined_at) "
+                    f"VALUES {marks} "
+                    "ON CONFLICT(user_id) DO UPDATE SET "
+                    "username=excluded.username, "
+                    "first_name=excluded.first_name, blocked=0",
+                    flat)
             conn.commit()
+            # মেমরি cache হালনাগাদ — broadcast-এ আবার DB query নয়।
+            global _cached_user_count, _user_ids_cache
+            if _user_ids_cache is not None:
+                known = set(_user_ids_cache)
+                _user_ids_cache.extend(
+                    uid for uid in latest if uid not in known)
+                _cached_user_count = len(_user_ids_cache)
+            elif _cached_user_count is not None:
+                _cached_user_count = max(
+                    _cached_user_count, len(_seen_users))
         except Exception as exc:
             logger.warning("track_user batch failed: %s", exc)
-            # ব্যর্থ হলে seen থেকে সরাও, পরের মেসেজে আবার চেষ্টা হবে।
             for uid in latest:
                 _seen_users.pop(uid, None)
         finally:
@@ -1167,85 +1272,153 @@ def track_user(user):
 
 
 def preload_caches():
-    """চালু হওয়ার সময় ক্যাশগুলো ভরে রাখো (পেছনের থ্রেডে) —
-    প্রথম কমান্ডগুলোকে ডেটাবেসের জন্য অপেক্ষা করতে হবে না।
-    আগের ইউজারদের seen তালিকায় তুলে রাখলে restart-এর পর
-    প্রতিটা ইউজারের প্রথম কমান্ডে আবার লেখা লাগে না।"""
+    """Startup-এই সব cache সরাসরি ভরো (পেছনের থ্রেডে, পরপর —
+    একটাই Turso কানেকশন)। আগে get_all_videos() ঠান্ডা cache-এ
+    খালি তালিকা ফিরিয়ে পেছনে load শুরু করত, preload 'warm' বলে
+    শেষ হয়ে যেত, আর stats সেই খালি তালিকাকেই 0 ধরে ৫ মিনিট
+    আটকে রাখত। এখন load শেষ না হলে warm বলা হয় না, stats-ও
+    startup-এই আসল হিসাব দিয়ে ভরে।"""
+    global _cached_user_count, _user_ids_cache, _user_ids_cache_at
+    global _recent_users_cache, _recent_users_cache_at
+    global _last_known_pending_count, _last_known_pending_at
+    global _next_pending_due, _next_pending_due_known
+    users_loaded = None
     try:
-        get_setting("ad_rotation", "0")
-        get_all_videos()
-        get_ad_links()
-        extra_admin_ids(force=True)
-        conn = db_connect()
         try:
+            _load_settings_cache()
+            fn = globals().get("_load_total_downloads")
+            if fn is not None:
+                fn()
+        except Exception as exc:
+            logger.warning("preload settings failed: %s", exc)
+        for name, loader in (
+                ("videos", _load_videos_cache_sync),
+                ("ad_links", _load_ad_links_cache_sync)):
             try:
-                rows = conn.execute(
-                    "SELECT user_id, username, first_name, "
-                    "COALESCE(blocked, 0) FROM users"
-                ).fetchall()
-            except Exception:
-                rows = [
-                    (*row, 0) for row in conn.execute(
-                        "SELECT user_id, username, first_name FROM users"
-                    ).fetchall()
-                ]
-            for uid, username, first_name, blocked in rows:
+                loader()
+            except Exception as exc:
+                logger.warning("preload %s failed: %s", name, exc)
+        try:
+            extra_admin_ids(force=True)
+        except Exception:
+            pass
+        try:
+            conn = db_connect()
+            try:
+                try:
+                    rows = _fetch_all_chunked(conn.execute(
+                        "SELECT user_id, username, first_name, "
+                        "COALESCE(blocked, 0), "
+                        "(SELECT COUNT(*) FROM pending_deletes), "
+                        "(SELECT MIN(delete_at) FROM pending_deletes) "
+                        "FROM users "
+                        "ORDER BY joined_at DESC, user_id DESC"))
+                except Exception:
+                    rows = [
+                        (*row, 0, None, None)
+                        for row in _fetch_all_chunked(conn.execute(
+                            "SELECT user_id, username, first_name "
+                            "FROM users "
+                            "ORDER BY joined_at DESC, user_id DESC"))
+                    ]
+            finally:
+                conn.close()
+            if not _db_authoritative():
+                raise _CacheNotReady("turso unreachable")
+            for uid, username, first_name, blocked, _pc, _nd in rows:
                 _seen_users.setdefault(
-                    uid, (username or "", first_name or "")
-                )
+                    uid, (username or "", first_name or ""))
                 if blocked:
                     _blocked_users.add(uid)
-            global _cached_user_count
-            _cached_user_count = len(rows)
-            logger.info("preload: %s users, caches warm", len(rows))
-        finally:
-            conn.close()
-    except Exception as exc:
-        logger.warning("preload_caches failed: %s", exc)
-    for _fn_name in ("_rebuild_panel_cache", "_rebuild_admin_screens"):
-        _fn = globals().get(_fn_name)
-        if _fn is not None:
+            users_loaded = len(rows)
+            _cached_user_count = users_loaded
+            _user_ids_cache = [row[0] for row in rows]
+            _user_ids_cache_at = time.time()
+            _recent_users_cache = (
+                users_loaded,
+                [(r[0], r[1], r[2]) for r in rows[:20]])
+            _recent_users_cache_at = time.time()
+            if rows:
+                _last_known_pending_count = int(rows[0][4] or 0)
+                _last_known_pending_at = time.time()
+                _next_pending_due = rows[0][5]
+                _next_pending_due_known = True
+        except Exception as exc:
+            logger.warning("preload users failed: %s", exc)
+        # Stats/Users startup-এই ভরো — প্রথম চাপেই আসল হিসাব।
+        fn = globals().get("_prime_admin_text_cache")
+        if fn is not None:
             try:
-                _fn()
-            except Exception:
-                pass
+                fn()
+            except Exception as exc:
+                logger.warning("preload stats prime failed: %s", exc)
+        for fn_name in ("_rebuild_panel_cache",
+                        "_rebuild_admin_screens"):
+            fn = globals().get(fn_name)
+            if fn is not None:
+                try:
+                    fn()
+                except Exception:
+                    pass
+        logger.info(
+            "preload: users=%s videos=%s ad_links=%s caches warm",
+            users_loaded if users_loaded is not None else "?",
+            _last_known_video_total
+            if _last_known_video_total is not None else "?",
+            _last_known_ad_link_total
+            if _last_known_ad_link_total is not None else "?")
+    finally:
+        _preload_done.set()
 
 
 def get_all_user_ids(include_blocked=False):
-    """Broadcast/notify-র তালিকা — ব্লক করা ইউজার বাদ।
-
-    Export-এ সবাইকে রাখতে include_blocked=True দাও।
-    """
-    conn = db_connect()
-    try:
-        if include_blocked:
-            rows = conn.execute(
-                "SELECT user_id FROM users ORDER BY user_id").fetchall()
+    """Broadcast/notify/export তালিকা — preload cache থেকে,
+    ৫ মিনিটের মধ্যে আবার Turso query নয়।"""
+    global _user_ids_cache, _user_ids_cache_at, _cached_user_count
+    if (_user_ids_cache is not None
+            and time.time() - _user_ids_cache_at < 300):
+        ids = list(_user_ids_cache)
+    else:
+        conn = db_connect()
+        try:
+            rows = _fetch_all_chunked(conn.execute(
+                "SELECT user_id FROM users ORDER BY user_id"))
+        finally:
+            conn.close()
+        if not _db_authoritative():
+            if _user_ids_cache is None:
+                raise _CacheNotReady("turso unreachable")
+            ids = list(_user_ids_cache)
         else:
-            try:
-                rows = conn.execute(
-                    "SELECT user_id FROM users "
-                    "WHERE COALESCE(blocked, 0) = 0 ORDER BY user_id"
-                ).fetchall()
-            except Exception:
-                rows = conn.execute(
-                    "SELECT user_id FROM users ORDER BY user_id").fetchall()
-        return [row[0] for row in rows
-                if include_blocked or row[0] not in _blocked_users]
-    finally:
-        conn.close()
+            ids = [row[0] for row in rows]
+            _user_ids_cache = list(ids)
+            _user_ids_cache_at = time.time()
+            _cached_user_count = len(ids)
+    if include_blocked:
+        return ids
+    return [uid for uid in ids if uid not in _blocked_users]
 
 
 def get_user_count():
+    """মোট ইউজার; অজানা হলে None (ভুল 0 নয়)।"""
+    global _cached_user_count
+    if _cached_user_count is not None:
+        return _cached_user_count
     conn = db_connect()
     try:
         row = conn.execute("SELECT COUNT(*) FROM users").fetchone()
-        return row[0] if row else 0
     finally:
         conn.close()
+    if not _db_authoritative():
+        return _cached_user_count
+    _cached_user_count = int(row[0]) if row else 0
+    return _cached_user_count
 
 
 def get_recent_users(limit=20):
+    if (_recent_users_cache is not None
+            and time.time() - _recent_users_cache_at < 300):
+        return list(_recent_users_cache[1][:limit])
     conn = db_connect()
     try:
         return conn.execute(
@@ -1264,12 +1437,13 @@ def add_video(file_id, title, file_unique_id=""):
 
     Returns (video_id, title)।
     """
+    global _last_known_video_total
     conn = db_connect()
     try:
         cur = conn.execute(
             "INSERT INTO videos "
             "(file_id, title, views, added_at, file_unique_id) "
-            "VALUES (?, ?, 0, ?, ?)",
+            "VALUES (?, ?, 0, ?, ?) RETURNING id",
             (
                 file_id,
                 title or "",
@@ -1277,12 +1451,8 @@ def add_video(file_id, title, file_unique_id=""):
                 file_unique_id or "",
             ),
         )
-        video_id = getattr(cur, "lastrowid", None)
-        if not video_id:
-            row = conn.execute(
-                "SELECT id FROM videos ORDER BY id DESC LIMIT 1"
-            ).fetchone()
-            video_id = row[0] if row else 0
+        row = cur.fetchone()
+        video_id = row[0] if row else getattr(cur, "lastrowid", 0)
         if not title:
             title = f"ভিডিও #{video_id}"
             conn.execute(
@@ -1304,6 +1474,11 @@ def add_video(file_id, title, file_unique_id=""):
             file_unique_id or "",
         ))
         _rebuild_video_index()
+    elif _last_known_video_total is not None:
+        _last_known_video_total += 1
+    drop = globals().get("_drop_admin_text_cache")
+    if drop:
+        drop()
     return result
 
 
@@ -1311,7 +1486,7 @@ def find_video_by_unique_id(file_unique_id):
     """একই ভিডিও আগেই জমা আছে কি না দেখো। থাকলে (id, title)।"""
     if not file_unique_id:
         return None
-    _videos_rows_cached()
+    _load_videos_cache_sync()
     return _video_unique.get(file_unique_id)
 
 
@@ -1352,7 +1527,7 @@ def caption_title(caption):
 
 
 def get_video(video_id):
-    rows = _videos_rows_cached()
+    rows = _load_videos_cache_sync()
     pos = _video_pos.get(video_id)
     if pos is None or pos >= len(rows):
         return None
@@ -1362,7 +1537,7 @@ def get_video(video_id):
 
 def get_videos_page(page):
     """এক পেজের ভিডিও (নতুনগুলো আগে)। Returns (rows, total)।"""
-    all_rows = _videos_rows_cached()  # কপি ছাড়া, শুধু পেজটা slice
+    all_rows = _load_videos_cache_sync()  # থ্রেড থেকে আসে
     start = page * PAGE_SIZE
     rows = [
         (row[0], row[2], row[3])
@@ -1372,36 +1547,20 @@ def get_videos_page(page):
 
 
 def _videos_rows_cached():
-    """ক্যাশের তালিকাটাই (কপি ছাড়া) — শুধু পড়ার জন্য।
-
-    ক্যাশ ঠান্ডা থাকলে event loop-এ DB টানা যাবে না (একমাত্র
-    Turso স্লটের লাইনে পুরো বট আটকে যেত — freeze)। পেছনের
-    থ্রেডে ভরো, ততক্ষণ খালি তালিকা; preload সাধারণত আগেই
-    ভরে রাখে, তাই এটা শুধু অস্বাভাবিক মুহূর্তের জন্য।"""
-    global _videos_cache
+    """Cache-এর তালিকা (কপি ছাড়া)। ঠান্ডা হলে event loop DB-র
+    জন্য থামে না — পেছনে ভরে, খালি তালিকা ফেরে; কিন্তু মোট
+    হিসাবের জন্য এই খালি তালিকা ব্যবহার করা যাবে না (সেটা
+    get_video_stats-এর শেষ-জানা/None হিসাব)।"""
     if _videos_cache is None:
-        def _load():
-            global _videos_cache
-            conn = db_connect()
-            try:
-                _videos_cache = [
-                    tuple(row)
-                    for row in conn.execute(
-                        "SELECT id, file_id, title, views, added_at, "
-                        "COALESCE(file_unique_id, '') FROM videos "
-                        "ORDER BY id DESC"
-                    ).fetchall()
-                ]
-            finally:
-                conn.close()
-            _rebuild_video_index()
-        _refresh_cache_bg("videos-cold", _load)
+        _refresh_cache_bg("videos-cold", _load_videos_cache_sync)
         return []
     return _videos_cache
 
 
 def get_all_videos():
-    return list(_videos_rows_cached())
+    """থ্রেড থেকে ডাকো: ঠান্ডা cache সরাসরি ভরে আসল তালিকা দাও
+    (খালি backup/duplicate ভুল আটকাতে)।"""
+    return list(_load_videos_cache_sync())
 
 
 def update_video_title(video_id, title):
@@ -1426,6 +1585,7 @@ def update_video_title(video_id, title):
 
 
 def delete_video(video_id):
+    global _last_known_video_total
     conn = db_connect()
     try:
         conn.execute("DELETE FROM videos WHERE id = ?", (video_id,))
@@ -1438,10 +1598,17 @@ def delete_video(video_id):
     if _videos_cache is not None:
         _videos_cache[:] = [r for r in _videos_cache if r[0] != video_id]
         _rebuild_video_index()
+    elif _last_known_video_total:
+        _last_known_video_total -= 1
+    drop = globals().get("_drop_admin_text_cache")
+    if drop:
+        drop()
 
 
 def _bump_cached_views(video_ids):
-    global _total_views_cache
+    global _total_views_cache, _last_known_total_views
+    if _last_known_total_views is not None:
+        _last_known_total_views += len(video_ids)
     if _videos_cache is None:
         return
     if _total_views_cache is not None:
@@ -1505,13 +1672,23 @@ def flush_pending_views():
         counts[v] = counts.get(v, 0) + 1
     conn = db_connect()
     try:
-        conn.executemany(
-            "UPDATE videos SET views = views + ? WHERE id = ?",
-            [(n, vid) for vid, n in counts.items()],
-        )
+        # executemany = সারি প্রতি Turso round-trip। CASE batch:
+        # ১০০ ভিডিওর ভিউ একটাই query-তে।
+        items = list(counts.items())
+        for k in range(0, len(items), 100):
+            chunk = items[k:k + 100]
+            cases = " ".join("WHEN ? THEN ?" for _ in chunk)
+            marks = ",".join("?" for _ in chunk)
+            flat = [v for vid, n in chunk for v in (vid, n)]
+            flat += [vid for vid, _n in chunk]
+            conn.execute(
+                f"UPDATE videos SET views = views + "
+                f"CASE id {cases} ELSE 0 END WHERE id IN ({marks})",
+                flat)
         conn.commit()
     except Exception as exc:
         logger.warning("flush_pending_views failed: %s", exc)
+        _pending_view_ids[:0] = ids  # ভিউ হিসাব হারাবে না
     finally:
         conn.close()
         with _views_flush_lock:
@@ -1519,10 +1696,20 @@ def flush_pending_views():
 
 
 def get_video_stats():
-    rows = _videos_rows_cached()
+    """(মোট ভিডিও, মোট ভিউ)। Cache ঠান্ডা হলে শেষ জানা মান,
+    জানা না থাকলে (None, None) — ভুল 0 কখনো নয়।"""
+    if _videos_cache is None:
+        _refresh_cache_bg("videos-cold", _load_videos_cache_sync)
+        return _last_known_video_total, _last_known_total_views
     if _total_views_cache is None:
         _rebuild_video_index()
-    return len(rows), _total_views_cache or 0
+    return len(_videos_cache), _total_views_cache or 0
+
+
+def get_video_stats_sync():
+    """থ্রেড থেকে: ঠান্ডা cache ভরে আসল হিসাব দাও।"""
+    _load_videos_cache_sync()
+    return get_video_stats()
 
 
 def _load_settings_cache():
@@ -1534,17 +1721,22 @@ def _load_settings_cache():
             return _settings_cache
         conn = db_connect()
         try:
-            _settings_cache = {
+            loaded = {
                 row[0]: row[1]
                 for row in conn.execute(
                     "SELECT key, value FROM settings"
                 ).fetchall()
             }
         except Exception as exc:
+            # ব্যর্থ load-কে খালি settings ধরে cache করো না —
+            # তাহলে default/0 চিরদিন আটকে থাকত। পরেরবার আবার হবে।
             logger.warning("settings load failed: %s", exc)
-            _settings_cache = {}
+            return {}
         finally:
             conn.close()
+        if not _db_authoritative():
+            return {}
+        _settings_cache = loaded
     return _settings_cache
 
 
@@ -1599,6 +1791,44 @@ def set_setting(key, value):
     fn = globals().get("_invalidate_panel_cache")
     if fn:
         fn()
+
+
+_total_downloads_loaded = False
+
+
+def _load_total_downloads():
+    """ডাউনলোড হিসাব settings থেকে তোলো — restart-এ 0 হবে না।"""
+    global _total_downloads, _total_downloads_loaded
+    if _total_downloads_loaded:
+        return _total_downloads
+    try:
+        stored = int(get_setting("total_downloads", "0") or 0)
+    except (TypeError, ValueError):
+        stored = 0
+    _total_downloads = max(_total_downloads, stored)
+    if _settings_cache is not None:
+        _total_downloads_loaded = True
+    return _total_downloads
+
+
+def _save_total_downloads_bg():
+    value = str(_total_downloads)
+    def _run():
+        try:
+            conn = db_connect()
+            try:
+                conn.execute(
+                    "INSERT INTO settings (key, value) VALUES (?, ?) "
+                    "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                    ("total_downloads", value))
+                conn.commit()
+            finally:
+                conn.close()
+            if _settings_cache is not None:
+                _settings_cache["total_downloads"] = value
+        except Exception as exc:
+            logger.warning("total_downloads save failed: %s", exc)
+    threading.Thread(target=_run, daemon=True).start()
 
 
 # ---------------- নতুন ভিডিও নোটিফিকেশন ----------------
@@ -1760,82 +1990,74 @@ def schedule_new_video_notification(bot, title):
 
 
 def add_ad_link(url):
-    """নতুন অ্যাড লিংক তালিকায় যোগ করো। Returns (id, মোট লিংক)।"""
+    """নতুন অ্যাড লিংক যোগ করো। Returns (id, মোট লিংক)।
+    RETURNING + cache হিসাব — আলাদা id/count query নয়।"""
+    global _last_known_ad_link_total
+    try:
+        _load_ad_links_cache_sync()
+    except Exception:
+        pass
     conn = db_connect()
     try:
         cur = conn.execute(
-            "INSERT INTO ad_links (url, added_at) VALUES (?, ?)",
-            (url, datetime.now().isoformat(timespec="seconds")),
-        )
+            "INSERT INTO ad_links (url, added_at) VALUES (?, ?) "
+            "RETURNING id",
+            (url, datetime.now().isoformat(timespec="seconds")))
+        row = cur.fetchone()
+        link_id = row[0] if row else getattr(cur, "lastrowid", 0)
         conn.commit()
-        link_id = getattr(cur, "lastrowid", None)
-        if not link_id:
-            row = conn.execute(
-                "SELECT id FROM ad_links ORDER BY id DESC LIMIT 1"
-            ).fetchone()
-            link_id = row[0] if row else 0
-        total = conn.execute("SELECT COUNT(*) FROM ad_links").fetchone()[0]
-        _drop = globals().get("_drop_admin_screen")
-        if _drop:
-            _drop("adlinks")
-        if _ad_links_cache is not None:
-            _ad_links_cache.append((link_id, url))
-        return link_id, total
     finally:
         conn.close()
+    _drop = globals().get("_drop_admin_screen")
+    if _drop:
+        _drop("adlinks")
+    if _ad_links_cache is not None:
+        _ad_links_cache.append((link_id, url))
+        _last_known_ad_link_total = len(_ad_links_cache)
+    elif _last_known_ad_link_total is not None:
+        _last_known_ad_link_total += 1
+    return link_id, _last_known_ad_link_total
 
 
 def get_ad_links():
-    """সব অ্যাড লিংক — মেমরি ক্যাশ থেকে, বদল হলে তবেই আবার পড়ে।"""
-    global _ad_links_cache
-    if _ad_links_cache is None:
-        # ঠান্ডা ক্যাশে event loop DB-র জন্য থামবে না — পেছনে
-        # ভরো (preload আগেই ভরে রাখে; এটা শুধু fallback)।
-        def _load():
-            global _ad_links_cache
-            conn = db_connect()
-            try:
-                _ad_links_cache = [
-                    tuple(row)
-                    for row in conn.execute(
-                        "SELECT id, url FROM ad_links ORDER BY id"
-                    ).fetchall()
-                ]
-            finally:
-                conn.close()
-        _refresh_cache_bg("ad_links-cold", _load)
-        return []
-    return list(_ad_links_cache)
+    """সব অ্যাড লিংক — থ্রেড থেকে ডাকো, ঠান্ডা cache সরাসরি ভরো
+    (খালি তালিকাকে আসল ধরে backup/import ভুল হবে না)।"""
+    return list(_load_ad_links_cache_sync())
 
 
 def delete_ad_link(link_id):
+    global _last_known_ad_link_total
     conn = db_connect()
     try:
         conn.execute("DELETE FROM ad_links WHERE id = ?", (link_id,))
         conn.commit()
-        _drop = globals().get("_drop_admin_screen")
-        if _drop:
-            _drop("adlinks")
-        if _ad_links_cache is not None:
-            _ad_links_cache[:] = [
-                r for r in _ad_links_cache if r[0] != link_id
-            ]
     finally:
         conn.close()
+    _drop = globals().get("_drop_admin_screen")
+    if _drop:
+        _drop("adlinks")
+    if _ad_links_cache is not None:
+        _ad_links_cache[:] = [
+            r for r in _ad_links_cache if r[0] != link_id]
+        _last_known_ad_link_total = len(_ad_links_cache)
+    elif _last_known_ad_link_total:
+        _last_known_ad_link_total -= 1
 
 
 def clear_ad_links():
+    global _last_known_ad_link_total
     conn = db_connect()
     try:
         conn.execute("DELETE FROM ad_links")
         conn.commit()
-        _drop = globals().get("_drop_admin_screen")
-        if _drop:
-            _drop("adlinks")
-        if _ad_links_cache is not None:
-            _ad_links_cache[:] = []
     finally:
         conn.close()
+    _drop = globals().get("_drop_admin_screen")
+    if _drop:
+        _drop("adlinks")
+    if _ad_links_cache is not None:
+        _ad_links_cache[:] = []
+    _last_known_ad_link_total = 0
 
 
 def next_ad_link():
@@ -1845,7 +2067,11 @@ def next_ad_link():
     যাতে সব লিংক সমানভাবে দেখানো হয়। তালিকা খালি থাকলে ""।
     """
     global _ad_rotation_counter
-    links = _ad_links_cache if _ad_links_cache is not None else get_ad_links()
+    links = _ad_links_cache
+    if links is None:
+        # Event loop-এ DB নয় — পেছনে ভরো, ততক্ষণ seed link।
+        _refresh_cache_bg("ad_links-cold", _load_ad_links_cache_sync)
+        links = []
     if not links:
         # তালিকা খালি/ক্যাশ সমস্যা হলেও প্রতিবার অ্যাড আসতেই হবে —
         # শাদিনের বীজ লিংকগুলোই ঘুরিয়ে দেখাও।
@@ -2258,7 +2484,9 @@ async def download_and_send_video(update, context, url):
                         "আর লিংক বানাতেও পারিনি — একটু পরে আবার চেষ্টা করো।"
                     )
                     return
+            _load_total_downloads()
             _total_downloads += 1
+            _save_total_downloads_bg()
             try:
                 await status_msg.delete()
             except Exception:
@@ -2428,16 +2656,76 @@ _admin_text_lock = threading.Lock()
 _admin_refresh_started = False
 ADMIN_TEXT_REFRESH_SECONDS = 300  # প্রতি 20s-এ 2 Turso query একমাত্র স্লটে চাপ দিত; Stats 60s-এর মধ্যে হালনাগাদ
 
+STATS_LOADING_TEXT = (
+    "⏳ Stats লোড হচ্ছে — হিসাব তৈরি হলেই আসল সংখ্যা দেখাবে।\n"
+    "একটু পরে আবার Stats চাপ দাও।")
+USERS_LOADING_TEXT = (
+    "⏳ ইউজার তালিকা লোড হচ্ছে — একটু পরে আবার চাপ দাও।")
+_ADMIN_BUILDERS = {}
+_admin_prime_lock = threading.Lock()
+
+
+def _admin_builder(key):
+    if not _ADMIN_BUILDERS:
+        _ADMIN_BUILDERS.update({
+            "stats": globals().get("_build_stats_text"),
+            "users": globals().get("_build_users_text"),
+        })
+    return _ADMIN_BUILDERS.get(key)
+
+
+def _refresh_admin_text_bg(key):
+    """একটা admin text পেছনে নতুন করো; ব্যর্থ হলে আগেরটাই থাকে।"""
+    with _admin_text_lock:
+        if key in _admin_text_refreshing:
+            return
+        _admin_text_refreshing.add(key)
+    def _run():
+        try:
+            builder = _admin_builder(key)
+            if builder is None:
+                return
+            value = builder()
+            with _admin_text_lock:
+                _admin_text_cache[key] = (time.time(), value)
+        except Exception as exc:
+            logger.warning("admin cache %s failed: %s", key, exc)
+        finally:
+            with _admin_text_lock:
+                _admin_text_refreshing.discard(key)
+    threading.Thread(target=_run, daemon=True).start()
+
+
+def _prime_admin_text_cache():
+    """Startup-এ stats/users আসল হিসাব দিয়ে ভরো (preload থ্রেডে)।
+    ব্যর্থ হলে cache খালি থাকে — loading দেখাবে, ভুল 0 নয়।"""
+    with _admin_prime_lock:
+        for key in ("stats", "users"):
+            builder = _admin_builder(key)
+            if builder is None:
+                continue
+            try:
+                value = builder()
+            except Exception as exc:
+                logger.warning("admin prime %s failed: %s", key, exc)
+                continue
+            with _admin_text_lock:
+                _admin_text_cache[key] = (time.time(), value)
+
+
 def _admin_text_refresh_loop():
-    """Stats/Users হিসাব পেছনে automatically আপডেট রাখো।
-    একটা থ্রেডে পরপর দুটো builder চলে — Turso কানেকশন
-    একটাই (pool size 1), parallel কানেকশন কখনো খোলে না।"""
+    """Stats/Users পেছনে আপডেট রাখো। Preload prime শেষ হওয়ার
+    আগে duplicate query নয়; cache না থাকলে ৩০০ সেকেন্ড বসে না
+    থেকে ১০ সেকেন্ড পর আবার চেষ্টা — zero/loading আটকে থাকে না।"""
+    _preload_done.wait(timeout=180)
     while True:
-        for key, builder_name in (
-            ("stats", "_build_stats_text"),
-            ("users", "_build_users_text"),
-        ):
-            builder = globals().get(builder_name)
+        missing = False
+        for key in ("stats", "users"):
+            with _admin_text_lock:
+                hit = _admin_text_cache.get(key)
+            if hit and time.time() - hit[0] < ADMIN_TEXT_REFRESH_SECONDS:
+                continue
+            builder = _admin_builder(key)
             if builder is None:
                 continue
             _t0 = time.time()
@@ -2446,23 +2734,33 @@ def _admin_text_refresh_loop():
                 with _admin_text_lock:
                     _admin_text_cache[key] = (time.time(), value)
             except Exception as exc:
-                logger.warning("admin auto-refresh %s failed: %s", key, exc)
-            _dt = time.time() - _t0
-            if _dt > 2:
+                missing = True
                 logger.warning(
-                    "periodic slow: admin-refresh %s %.1fs", key, _dt)
-            time.sleep(2)  # দুই query-র মাঝে ফাঁক — DB স্লট ছাড়ো
-        # প্যানেল + বাকি admin screen আগেই বানিয়ে রাখো, যাতে
-        # চাপ দিলে কোনো DB/thread-এর জন্য অপেক্ষা না থাকে।
-        for _fn_name in ("_rebuild_panel_cache", "_rebuild_admin_screens"):
-            _fn = globals().get(_fn_name)
-            if _fn is not None:
+                    "admin auto-refresh %s failed: %s", key, exc)
+            if time.time() - _t0 > 2:
+                logger.warning(
+                    "periodic slow: admin-refresh %s %.1fs",
+                    key, time.time() - _t0)
+            time.sleep(2)
+        for fn_name in ("_rebuild_panel_cache",
+                        "_rebuild_admin_screens"):
+            fn = globals().get(fn_name)
+            if fn is not None:
                 try:
-                    _fn()
+                    fn()
                 except Exception as exc:
                     logger.warning("admin auto-refresh %s failed: %s",
-                                   _fn_name, exc)
-        time.sleep(ADMIN_TEXT_REFRESH_SECONDS)
+                                   fn_name, exc)
+        with _admin_text_lock:
+            stamps = [_admin_text_cache[k][0]
+                      for k in ("stats", "users")
+                      if k in _admin_text_cache]
+        if missing or len(stamps) < 2:
+            time.sleep(10)
+        else:
+            wait = ADMIN_TEXT_REFRESH_SECONDS - (time.time() - min(stamps))
+            time.sleep(max(10, min(ADMIN_TEXT_REFRESH_SECONDS, wait)))
+
 
 def _start_admin_text_refresh():
     global _admin_refresh_started
@@ -2477,46 +2775,56 @@ def _start_admin_text_refresh():
     logger.info("admin stats/users auto-refresh cholche (proti %ss)",
                 ADMIN_TEXT_REFRESH_SECONDS)
 
+
 def _cached_admin_text(key, builder, ttl=20):
     now = time.time()
     with _admin_text_lock:
         hit = _admin_text_cache.get(key)
-        if hit and now - hit[0] < ttl:
-            return hit[1]
-        if hit and key not in _admin_text_refreshing:
-            _admin_text_refreshing.add(key)
-            def _refresh():
-                try:
-                    value = builder()
-                    with _admin_text_lock:
-                        _admin_text_cache[key] = (time.time(), value)
-                except Exception as exc:
-                    logger.warning("admin cache %s failed: %s", key, exc)
-                finally:
-                    with _admin_text_lock:
-                        _admin_text_refreshing.discard(key)
-            threading.Thread(target=_refresh, daemon=True).start()
-            return hit[1]
-    value = builder()
+    if hit and now - hit[0] < ttl:
+        return hit[1]
+    if hit:
+        _refresh_admin_text_bg(key)
+        return hit[1]
+    try:
+        value = builder()
+    except Exception as exc:
+        logger.warning("admin cache %s not ready: %s", key, exc)
+        return (STATS_LOADING_TEXT if key == "stats"
+                else USERS_LOADING_TEXT)
     with _admin_text_lock:
         _admin_text_cache[key] = (time.time(), value)
     return value
 
+
+_admin_drop_last = 0.0
+
+
 def _drop_admin_text_cache():
+    """আগের হিসাব ফেলো না — stale চিহ্ন দিয়ে পেছনে নতুনটা ভরো।
+    টানা আপলোডে প্রতি বার DB query নয়: ৩০ সেকেন্ডে একবার refresh।"""
+    global _admin_drop_last
     with _admin_text_lock:
-        _admin_text_cache.clear()
+        for key, (_ts, value) in list(_admin_text_cache.items()):
+            _admin_text_cache[key] = (0.0, value)
+    now = time.time()
+    if now - _admin_drop_last < 30:
+        return
+    _admin_drop_last = now
+    for key in ("stats", "users"):
+        _refresh_admin_text_bg(key)
+
 
 def _admin_text_cached_only(key):
-    """Cache-এ থাকলে সাথে সাথে দাও (পুরনো হলেও, পেছনে refresh
-    চলবে); না থাকলে None — ডাকার জায়গা তখন thread-এ বানাবে।"""
+    """Cache থাকলে সাথে সাথে (পুরনো হলেও, পেছনে refresh চলবে);
+    না থাকলে None — ডাকার জায়গা thread-এ বানাবে/loading দেবে।"""
     with _admin_text_lock:
         hit = _admin_text_cache.get(key)
     if hit:
         if time.time() - hit[0] >= 20:
-            # stale: পুরনোটাই দাও, নতুনটা refresh loop ভরবে
-            pass
+            _refresh_admin_text_bg(key)
         return hit[1]
     return None
+
 
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     track_user(update.effective_user)
@@ -2674,9 +2982,9 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
             )
             return
         if awaiting == "broadcast":
-            if not (_cached_user_count
-                    if _cached_user_count is not None
-                    else await asyncio.to_thread(get_user_count)):
+            _uc = (_cached_user_count if _cached_user_count is not None
+                   else await asyncio.to_thread(get_user_count))
+            if _uc == 0:
                 _reply_bg(update.message,
                     "❌ এখনো কোনো ইউজার নেই — কেউ বট ব্যবহার করেনি।",
                     reply_markup=main_menu(user_id),
@@ -2786,6 +3094,23 @@ EMPTY_VIDEOS_TEXT = (
     "😔 এখনো কোনো ভিডিও দেওয়া হয়নি।\n"
     "নতুন ভিডিও এলে এখানেই দেখতে পাবে, একটু পরে আবার এসো।"
 )
+LOADING_VIDEOS_TEXT = (
+    "⏳ ভিডিওর হিসাব লোড হচ্ছে — একটু পরে আবার "
+    "🎬 ভিডিও দেখুন চাপ দাও।"
+)
+
+
+async def _ensure_videos_loaded():
+    """ঠান্ডা cache থ্রেডে ভরো (event loop আটকায় না)।
+    Returns True হলে আসল তালিকা তৈরি।"""
+    if _videos_cache is not None:
+        return True
+    try:
+        await asyncio.to_thread(_load_videos_cache_sync)
+    except Exception as exc:
+        logger.warning("videos load failed: %s", exc)
+        return False
+    return _videos_cache is not None
 
 
 def video_auto_remove_text():
@@ -2800,11 +3125,13 @@ def video_batch_slice(batch_index):
     """একটা ব্যাচের ভিডিও (নতুন→পুরনো)। batch 0 = সবচেয়ে নতুন
     প্রথম ব্যাচ (New), batch 1, 2, ... = তার আগের ব্যাচগুলো (Old)।
     Returns (rows, total, batch_size)।"""
-    rows = _videos_rows_cached()  # নতুনগুলো আগে (id DESC), কপি ছাড়া
+    rows = _videos_rows_cached()
     size = get_video_batch_size()
     batch_index = max(0, int(batch_index))
     start = batch_index * size
-    return rows[start:start + size], len(rows), size
+    total = (len(rows) if _videos_cache is not None
+             else _last_known_video_total)
+    return rows[start:start + size], total, size
 
 
 RANGES_PER_PAGE = 24  # এক পেজে ২৪টা range বাটন (৪টা করে ৬ সারি)
@@ -2815,7 +3142,7 @@ def video_range_count(total):
     """মোট ভিডিও থেকে কয়টা range বাটন হবে — নতুন ভিডিও
     উঠলেই হিসাব নিজে নিজে বেড়ে যায়, ডিলিট হলে কমে।"""
     size = get_video_batch_size()
-    if total <= 0:
+    if not total or total <= 0:
         return 0
     return (int(total) + size - 1) // size
 
@@ -2835,6 +3162,10 @@ def watch_buttons_markup(total=None, page=0):
     মতো দূরের range-ও দুই-তিন চাপেই পাওয়া যায়।"""
     if total is None:
         total, _views = get_video_stats()
+    if total is None:
+        return InlineKeyboardMarkup([[
+            InlineKeyboardButton(
+                "🔄 আবার দেখো", callback_data="videos:page:0")]])
     total = int(total)
     size = get_video_batch_size()
     cache_key = ("markup", total, int(page), size)
@@ -2880,6 +3211,8 @@ def watch_buttons_markup(total=None, page=0):
 
 
 def watch_buttons_text(total, page=0):
+    if total is None:
+        return LOADING_VIDEOS_TEXT
     size_bn = bn_num(get_video_batch_size())
     ranges = video_range_count(total)
     pages = max(1, (ranges + RANGES_PER_PAGE - 1) // RANGES_PER_PAGE)
@@ -2924,6 +3257,7 @@ async def send_watch_buttons(bot, chat_id, total=None, note=None,
     সেশন হোম মেনু পাঠায়। delete_at না দিলে (শুরুর প্রম্পট /
     শেষ হওয়ার নোট) বাটন থেকে যায়।"""
     if total is None:
+        await _ensure_videos_loaded()
         total, _views = get_video_stats()
     text = watch_buttons_text(total, page=page)
     if note:
@@ -2952,22 +3286,20 @@ async def send_watch_buttons(bot, chat_id, total=None, note=None,
 
 
 async def show_video_play_prompt(send_func):
+    if not await _ensure_videos_loaded():
+        await send_func(LOADING_VIDEOS_TEXT)
+        return
     total, _views = get_video_stats()
-    if total == 0:
+    if not total:
         message = await send_func(EMPTY_VIDEOS_TEXT)
     else:
         message = await send_func(
             video_play_prompt_text(total),
             reply_markup=video_play_prompt_markup(total),
         )
-    # শুরুর New/Old বাটনের মেসেজ অটো-ডিলিট হয় না — এখান
-    # থেকেই প্রথম ব্যাচ শুরু হয়। ব্যাচের পরের বাটন মেসেজ
-    # ভিডিওর কপির সাথেই মুছে যায় (send_watch_buttons-এ
-    # delete_at)। পুরনো বাটন মেসেজ থাকলে পরেরবার পাঠানোর
-    # সময় সেটা মুছে একটাই থাকে।
     chat_id = getattr(message, "chat_id", None)
     message_id = getattr(message, "message_id", None)
-    if chat_id and message_id and total > 0:
+    if chat_id and message_id and total:
         _watch_buttons_messages[chat_id] = message_id
 
 
@@ -3059,8 +3391,8 @@ def _pending_ops_worker():
     while True:
         time.sleep(2.0)
         with _pending_ops_lock:
-            ops = _pending_ops[:400]
-            del _pending_ops[:400]
+            ops = _pending_ops[:1000]
+            del _pending_ops[:1000]
         if not ops:
             continue
         _t0 = time.time()
@@ -3078,8 +3410,8 @@ def _pending_ops_worker():
         try:
             conn = db_connect()
             try:
-                for k in range(0, len(records), 100):
-                    chunk = records[k:k + 100]
+                for k in range(0, len(records), 200):
+                    chunk = records[k:k + 200]
                     marks = ",".join("(?, ?, ?)" for _ in chunk)
                     flat = [v for row in chunk for v in row]
                     conn.execute(
@@ -3090,8 +3422,8 @@ def _pending_ops_worker():
                         "DO UPDATE SET delete_at = excluded.delete_at",
                         flat,
                     )
-                for k in range(0, len(forgets), 100):
-                    chunk = forgets[k:k + 100]
+                for k in range(0, len(forgets), 200):
+                    chunk = forgets[k:k + 200]
                     marks = ",".join("(?, ?)" for _ in chunk)
                     flat = [v for row in chunk for v in row]
                     conn.execute(
@@ -3136,6 +3468,11 @@ def queue_pending_deletes(chat_id, message_ids, delete_at):
         if message_id
     ]
     if rows:
+        global _next_pending_due, _next_pending_due_known
+        if (not _next_pending_due_known or _next_pending_due is None
+                or delete_at < _next_pending_due):
+            _next_pending_due = float(delete_at)
+            _next_pending_due_known = True
         _queue_pending_op(("record", rows))
 
 
@@ -3150,34 +3487,57 @@ def queue_forget_pending_deletes(chat_id, message_ids):
 
 
 def get_due_pending_deletes(now=None):
-    """মেয়াদ পেরিয়ে যাওয়া (chat_id, message_id) জোড়ার তালিকা।"""
+    """মেয়াদ পেরোনো pending delete। পরের due জানা থাকলে আর
+    প্রতি ১৫ সেকেন্ডে Turso query নয় — due এলেই query হবে।"""
+    global _next_pending_due, _next_pending_due_known
     if now is None:
         now = time.time()
+    if _next_pending_due_known and (
+            _next_pending_due is None or _next_pending_due > now):
+        return []
     conn = db_connect()
     try:
-        return conn.execute(
+        rows = _fetch_all_chunked(conn.execute(
             "SELECT chat_id, message_id, delete_at FROM pending_deletes "
             "WHERE delete_at <= ? ORDER BY delete_at LIMIT 6000",
-            (float(now),),
-        ).fetchall()
+            (float(now),)), chunk=1000)
+        if rows:
+            _next_pending_due = min(row[2] for row in rows)
+            _next_pending_due_known = True
+        else:
+            row = conn.execute(
+                "SELECT MIN(delete_at) FROM pending_deletes").fetchone()
+            _next_pending_due = row[0] if row else None
+            _next_pending_due_known = True
+        return rows
     except Exception as exc:
         logger.warning("get_due_pending_deletes failed: %s", exc)
+        _next_pending_due_known = False
         return []
     finally:
         conn.close()
 
 
 def get_pending_delete_count():
+    global _last_known_pending_count, _last_known_pending_at
+    if (_last_known_pending_count is not None
+            and time.time() - _last_known_pending_at < 60):
+        return _last_known_pending_count
     conn = db_connect()
     try:
         row = conn.execute(
-            "SELECT COUNT(*) FROM pending_deletes"
-        ).fetchone()
-        return int(row[0]) if row else 0
+            "SELECT COUNT(*) FROM pending_deletes").fetchone()
     except Exception:
-        return -1
+        return (_last_known_pending_count
+                if _last_known_pending_count is not None else -1)
     finally:
         conn.close()
+    if not _db_authoritative():
+        return (_last_known_pending_count
+                if _last_known_pending_count is not None else -1)
+    _last_known_pending_count = int(row[0]) if row else 0
+    _last_known_pending_at = time.time()
+    return _last_known_pending_count
 
 
 def _delete_is_permanent_failure(exc):
@@ -3414,7 +3774,17 @@ async def _pending_delete_sweeper(bot):
             logger.warning("pending delete sweep failed: %s", exc)
         # বড় backlog শেষ হলে সাথে সাথে আবার — ১৫ সেকেন্ড
         # বসে থাকলে জমা কপি শেষ হতে দেরি হয়।
-        await asyncio.sleep(1 if done >= 500 else PENDING_DELETE_SWEEP_SECONDS)
+        if done >= 500:
+            await asyncio.sleep(1)
+        elif _next_pending_due_known and _next_pending_due:
+            wait = _next_pending_due - time.time()
+            await asyncio.sleep(
+                max(1, min(60, wait)) if wait > 0
+                else PENDING_DELETE_SWEEP_SECONDS)
+        elif _next_pending_due_known:
+            await asyncio.sleep(60)
+        else:
+            await asyncio.sleep(PENDING_DELETE_SWEEP_SECONDS)
 
 
 _delayed_delete_buckets = {}  # (chat_id, delete_at সেকেন্ড) -> [ids, task]
@@ -3587,14 +3957,20 @@ def _warm_db():
 
 
 def _warm_caches():
-    """শুধু ঠান্ডা ক্যাশ ভরো — গরম ক্যাশ প্রতি ৪ মিনিটে আবার
-    বানানো 0.15 CPU-তে অকারণ খরচ। থ্রেড থেকে চলে।"""
+    """শুধু ঠান্ডা cache থ্রেডে সরাসরি ভরো; stats cache খালি
+    থাকলে prime করো — loading/zero আটকে থাকবে না।"""
     if _settings_cache is None:
         _load_settings_cache()
+        _load_total_downloads()
     if _videos_cache is None:
-        get_all_videos()
+        _load_videos_cache_sync()
     if _ad_links_cache is None:
-        get_ad_links()  # পেছনে ভরার কাজ শুরু করে দেয়
+        _load_ad_links_cache_sync()
+    with _admin_text_lock:
+        missing = [k for k in ("stats", "users")
+                   if k not in _admin_text_cache]
+    if missing:
+        _prime_admin_text_cache()
     if _panel_cache is None:
         fn = globals().get("_rebuild_panel_cache")
         if fn is not None:
@@ -3820,10 +4196,12 @@ async def _run_video_watch_session(
         message_ids.append(prompt_message_id)
         queue_pending_deletes( chat_id, [prompt_message_id], delete_at)
     try:
+        loaded = await _ensure_videos_loaded()
         total, _views = get_video_stats()
-        if total == 0:
+        if not loaded or not total:
             message = await bot.send_message(
-                chat_id=chat_id, text=EMPTY_VIDEOS_TEXT
+                chat_id=chat_id,
+                text=EMPTY_VIDEOS_TEXT if loaded else LOADING_VIDEOS_TEXT
             )
             message_ids.append(message.message_id)
             queue_pending_deletes( 
@@ -4080,25 +4458,27 @@ async def _show_video_ad_gate_inner(bot, chat_id, prompt_message_id=None,
     না থাকলে অ্যাড না দেখিয়ে শেষ হওয়ার কথা জানিয়ে বাটন
     দুটো আবার দেখানো হয়।
     """
+    loaded = await _ensure_videos_loaded()
     total, _views = get_video_stats()
-    if total == 0:
+    if not loaded or not total:
+        empty_text = EMPTY_VIDEOS_TEXT if loaded else LOADING_VIDEOS_TEXT
         empty_message_id = prompt_message_id
         try:
             if prompt_message_id:
                 await bot.edit_message_text(
                     chat_id=chat_id,
                     message_id=prompt_message_id,
-                    text=EMPTY_VIDEOS_TEXT,
+                    text=empty_text,
                 )
             else:
                 message = await bot.send_message(
-                    chat_id=chat_id, text=EMPTY_VIDEOS_TEXT
+                    chat_id=chat_id, text=empty_text
                 )
                 empty_message_id = message.message_id
         except Exception:
             try:
                 message = await bot.send_message(
-                    chat_id=chat_id, text=EMPTY_VIDEOS_TEXT
+                    chat_id=chat_id, text=empty_text
                 )
                 empty_message_id = message.message_id
             except Exception as exc:
@@ -4328,28 +4708,46 @@ async def handle_video_upload(update: Update, context: ContextTypes.DEFAULT_TYPE
 # ---------------- অ্যাডমিন প্যানেল ----------------
 
 def _stats_counts():
-    """ইউজার + অটো-ডিলিট সংখ্যা একটাই query-তে (এক round-trip)।
-    আগে আলাদা আলাদা query-তে একমাত্র Turso কানেকশন বারবার
-    আটকে থাকত, অ্যাডমিন প্যানেলের জবাব পিছিয়ে যেত।"""
+    """ইউজার + pending সংখ্যা: preload-এর তাজা হিসাব থাকলে
+    query নয়, না হলে একটাই query। অজানা হলে _CacheNotReady।"""
+    global _cached_user_count
+    global _last_known_pending_count, _last_known_pending_at
+    if (_cached_user_count is not None
+            and _last_known_pending_count is not None
+            and time.time() - _last_known_pending_at < 60):
+        return _cached_user_count, _last_known_pending_count
     conn = db_connect()
     try:
         row = conn.execute(
             "SELECT (SELECT COUNT(*) FROM users), "
             "(SELECT COUNT(*) FROM pending_deletes)"
         ).fetchone()
-        result = (int(row[0]), int(row[1])) if row else (0, 0)
-        global _cached_user_count
-        _cached_user_count = result[0]
-        return result
     except Exception:
-        return get_user_count(), get_pending_delete_count()
+        if (_cached_user_count is not None
+                and _last_known_pending_count is not None):
+            return _cached_user_count, _last_known_pending_count
+        raise
     finally:
         conn.close()
+    if not _db_authoritative():
+        if (_cached_user_count is not None
+                and _last_known_pending_count is not None):
+            return _cached_user_count, _last_known_pending_count
+        raise _CacheNotReady("turso unreachable")
+    result = (int(row[0]), int(row[1])) if row else (0, 0)
+    _cached_user_count = result[0]
+    _last_known_pending_count = result[1]
+    _last_known_pending_at = time.time()
+    return result
 
 
 def _build_stats_text():
-    total_videos, total_views = get_video_stats()
+    # থ্রেডে চলে: ঠান্ডা video cache সরাসরি ভরো, 0 বসিও না।
+    total_videos, total_views = get_video_stats_sync()
+    if total_videos is None or total_views is None:
+        raise _CacheNotReady("videos not loaded")
     total_users, pending_count = _stats_counts()
+    _load_total_downloads()
     now = time.time()
     active_5m = active_1h = 0
     for t in list(_last_active.values()):
@@ -4367,7 +4765,8 @@ def _build_stats_text():
         f"👁 মোট ভিউ: {total_views}\n"
         f"📥 মোট ভিডিও ডাউনলোড হয়েছে: {_total_downloads}\n"
         f"💾 সংরক্ষণ: {db_storage_label()}\n"
-        f"🗑 অটো-ডিলিটের অপেক্ষায়: {pending_count}টা মেসেজ"
+        f"🗑 অটো-ডিলিটের অপেক্ষায়: {pending_count}টা মেসেজ\n"
+        "ℹ️ এখন Use করার হিসাব বট restart-এর পর থেকে।"
     )
 
 
@@ -4397,21 +4796,32 @@ def stats_text():
 
 
 def _build_users_text():
-    # মোট সংখ্যা + সাম্প্রতিক ২০ জন একটাই query-তে।
-    conn = db_connect()
-    try:
-        rows = conn.execute(
-            "SELECT user_id, username, first_name, "
-            "(SELECT COUNT(*) FROM users) FROM users "
-            "ORDER BY joined_at DESC, user_id DESC LIMIT 20"
-        ).fetchall()
-    finally:
-        conn.close()
-    total = int(rows[0][3]) if rows else 0
+    global _cached_user_count
+    global _recent_users_cache, _recent_users_cache_at
+    if (_recent_users_cache is not None
+            and time.time() - _recent_users_cache_at < 300):
+        total, rows = _recent_users_cache
+    else:
+        conn = db_connect()
+        try:
+            raw = conn.execute(
+                "SELECT user_id, username, first_name, "
+                "(SELECT COUNT(*) FROM users) FROM users "
+                "ORDER BY joined_at DESC, user_id DESC LIMIT 20"
+            ).fetchall()
+        finally:
+            conn.close()
+        if not _db_authoritative():
+            raise _CacheNotReady("turso unreachable")
+        total = int(raw[0][3]) if raw else 0
+        rows = [(r[0], r[1], r[2]) for r in raw]
+        _recent_users_cache = (total, rows)
+        _recent_users_cache_at = time.time()
+        _cached_user_count = total
     if total == 0:
         return "❌ এখনো কোনো ইউজার নেই — কেউ বট ব্যবহার করেনি।"
     lines = [f"👥 মোট ইউজার: {total}\n", "সাম্প্রতিক ইউজার:"]
-    for user_id, username, first_name, _total in rows:
+    for user_id, username, first_name in rows:
         name = f"@{username}" if username else (first_name or "")
         lines.append(f"<code>{user_id}</code> {esc(name)}")
     return "\n".join(lines)
@@ -4646,7 +5056,15 @@ async def _admin_screen(key, builder, *args):
     hit = _admin_screen_cache.get(key)
     if hit is not None:
         return hit
-    result = await asyncio.to_thread(builder, *args)
+    try:
+        result = await asyncio.to_thread(builder, *args)
+    except Exception as exc:
+        logger.warning("admin screen %s not ready: %s", key, exc)
+        return ("⏳ হিসাব লোড হচ্ছে — একটু পরে আবার চাপ দাও।",
+                InlineKeyboardMarkup([[
+                    InlineKeyboardButton(
+                        "⬅️ অ্যাডমিন প্যানেল",
+                        callback_data="admin:panel")]]))
     _admin_screen_cache[key] = result
     return result
 
@@ -4804,8 +5222,8 @@ async def do_broadcast(bot, text):
         def _save_refs():
             conn = db_connect()
             try:
-                for i in range(0, len(sent_refs), 100):
-                    chunk = sent_refs[i:i + 100]
+                for i in range(0, len(sent_refs), 200):
+                    chunk = sent_refs[i:i + 200]
                     marks = ",".join("(?, ?, ?)" for _ in chunk)
                     flat = [v for row in chunk for v in row]
                     conn.execute(
@@ -4881,8 +5299,8 @@ async def delete_last_broadcast(bot):
             else:
                 keep = set(failed_refs)
                 gone = [r for r in refs if (r[0], r[1]) not in keep]
-                for i in range(0, len(gone), 100):
-                    chunk = gone[i:i + 100]
+                for i in range(0, len(gone), 200):
+                    chunk = gone[i:i + 200]
                     marks = ",".join("(?, ?)" for _ in chunk)
                     flat = [v for row in chunk for v in row]
                     conn.execute(
@@ -4927,9 +5345,16 @@ def build_backup_text():
 
 
 async def send_backup(bot, chat_id):
-    # ১০০০+ ভিডিওর JSON বানানো event loop-এ নয় — থ্রেডে।
+    # JSON থ্রেডে; cache ঠান্ডা হলে সরাসরি ভরে — খালি backup নয়।
+    try:
+        backup_text = await asyncio.to_thread(build_backup_text)
+    except Exception as exc:
+        logger.warning("backup build failed: %s", exc)
+        await bot.send_message(
+            chat_id=chat_id,
+            text="⏳ ভিডিওর হিসাব লোড হচ্ছে — একটু পরে আবার Backup চাপ দাও।")
+        return
     total_videos, _views = get_video_stats()
-    backup_text = await asyncio.to_thread(build_backup_text)
     fd, tmp_path = tempfile.mkstemp(
         prefix="video_watch_backup_", suffix=".txt")
     with os.fdopen(fd, "w", encoding="utf-8") as f:
@@ -4953,58 +5378,72 @@ async def send_backup(bot, chat_id):
 
 
 def import_backup_data(data):
-    """ব্যাকআপ ডেটা থেকে ভিডিও/সেটিংস ফিরিয়ে আনো।
-
-    Returns (যোগ হওয়া ভিডিও, বাদ যাওয়া ভিডিও)।
-    """
+    """ব্যাকআপ ফিরিয়ে আনো — multi-values batch INSERT,
+    সারি প্রতি Turso round-trip নয় (৪০০০ ভিডিও = ~৮০ query)।"""
     added = 0
     skipped = 0
     all_rows = get_all_videos()
     existing = {row[1] for row in all_rows}
     existing_unique = {row[5] for row in all_rows if row[5]}
+    to_insert = []
+    for item in data.get("videos", []):
+        file_id = (item.get("file_id") or "").strip()
+        unique_id = (item.get("file_unique_id") or "").strip()
+        if (not file_id or file_id in existing
+                or (unique_id and unique_id in existing_unique)):
+            skipped += 1
+            continue
+        to_insert.append((
+            file_id, (item.get("title") or "")[:200],
+            int(item.get("views") or 0), item.get("added_at") or "",
+            unique_id))
+        existing.add(file_id)
+        if unique_id:
+            existing_unique.add(unique_id)
+        added += 1
     conn = db_connect()
     try:
-        for item in data.get("videos", []):
-            file_id = (item.get("file_id") or "").strip()
-            unique_id = (item.get("file_unique_id") or "").strip()
-            if (
-                not file_id
-                or file_id in existing
-                or (unique_id and unique_id in existing_unique)
-            ):
-                skipped += 1
-                continue
+        for k in range(0, len(to_insert), 50):
+            chunk = to_insert[k:k + 50]
+            marks = ",".join("(?, ?, ?, ?, ?)" for _ in chunk)
+            flat = [v for row in chunk for v in row]
             conn.execute(
                 "INSERT INTO videos "
                 "(file_id, title, views, added_at, file_unique_id) "
-                "VALUES (?, ?, ?, ?, ?)",
-                (
-                    file_id,
-                    (item.get("title") or "")[:200],
-                    int(item.get("views") or 0),
-                    item.get("added_at") or "",
-                    unique_id,
-                ),
-            )
-            existing.add(file_id)
-            if unique_id:
-                existing_unique.add(unique_id)
-            added += 1
+                f"VALUES {marks}", flat)
         conn.commit()
-        _invalidate_videos_cache()
     finally:
         conn.close()
-    # অ্যাড লিংক ফিরিয়ে আনো (আগের ব্যাকআপের একটা লিংকও চলবে)।
+    if added:
+        _invalidate_videos_cache()
+        _drop_admin_text_cache()
     urls = list(data.get("ad_links") or [])
     old_link = ((data.get("settings") or {}).get("ad_link") or "").strip()
     if old_link:
         urls.append(old_link)
     existing_urls = {url for _id, url in get_ad_links()}
+    new_urls = []
     for url in urls:
         url = (url or "").strip()
         if url and url not in existing_urls:
-            add_ad_link(url)
+            new_urls.append(url)
             existing_urls.add(url)
+    if new_urls:
+        now = datetime.now().isoformat(timespec="seconds")
+        conn = db_connect()
+        try:
+            for k in range(0, len(new_urls), 100):
+                chunk = new_urls[k:k + 100]
+                marks = ",".join("(?, ?)" for _ in chunk)
+                flat = [v for url in chunk for v in (url, now)]
+                conn.execute(
+                    f"INSERT INTO ad_links (url, added_at) VALUES {marks}",
+                    flat)
+            conn.commit()
+        finally:
+            conn.close()
+        _invalidate_ad_links_cache()
+        _drop_admin_screen("adlinks")
     return added, skipped
 
 
@@ -5039,7 +5478,8 @@ async def _gate_in_background(bot, chat_id, prompt_message_id, batch_index):
 
 async def _page_edit_in_background(query, total, page):
     if total is None:
-        total, _views = await asyncio.to_thread(get_video_stats)
+        await _ensure_videos_loaded()
+        total, _views = get_video_stats()
     key = (query.message.chat_id if query.message else 0, int(page))
     if key in _page_edit_inflight:
         return
@@ -5402,8 +5842,12 @@ async def _admin_callback_work(update, context, data, chat_id):
             await _edit_quiet(query, text, reply_markup=markup)
         elif action == "addad":
             context.user_data["awaiting"] = "ad_link"
-            total = len(_ad_links_cache) if _ad_links_cache is not None \
-                else len(await asyncio.to_thread(get_ad_links))
+            try:
+                total = len(_ad_links_cache) if _ad_links_cache is not None \
+                    else len(await asyncio.to_thread(get_ad_links))
+            except Exception:
+                total = _last_known_ad_link_total
+            total = total if total is not None else "লোড হচ্ছে"
             await context.bot.send_message(
                 chat_id=chat_id,
                 text=(
@@ -5427,6 +5871,8 @@ async def _admin_callback_work(update, context, data, chat_id):
             total = _cached_user_count
             if total is None:
                 total = await asyncio.to_thread(get_user_count)
+            if total is None:
+                total = "লোড হচ্ছে"
             await _edit_quiet(
                 query,
                 "📢 সবাইকে নতুন ভিডিওর খবর পাঠাবে?\n\n"
@@ -5463,10 +5909,14 @@ async def _admin_callback_work(update, context, data, chat_id):
                         notify_text = new_video_notification_text(
                             pending_titles)
                     else:
+                        await _ensure_videos_loaded()
                         total_videos, _v = get_video_stats()
+                        total_txt = (bn_num(total_videos)
+                                     if total_videos is not None
+                                     else "অনেক")
                         notify_text = (
                             "🎬 নতুন ভিডিও আপলোড হয়েছে!\n"
-                            f"🎬 মোট {bn_num(total_videos)}টা ভিডিও আছে।\n\n"
+                            f"🎬 মোট {total_txt}টা ভিডিও আছে।\n\n"
                             "বটে ঢুকে 🎬 ভিডিও দেখুন চাপ দিলেই দেখতে পারবা।"
                         )
                     sent, failed = await do_broadcast(
@@ -5645,8 +6095,8 @@ async def cmd_importusers(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 before = conn.execute("SELECT COUNT(*) FROM users").fetchone()[0]
                 # এক লাইনে ১০০ জন করে — executemany Turso-তে ৫০০ বার
                 # আলাদা নেটওয়ার্ক রাউন্ড-ট্রিপ করে বট আটকে দিত।
-                for i in range(0, len(ids), 100):
-                    chunk = ids[i:i + 100]
+                for i in range(0, len(ids), 500):
+                    chunk = ids[i:i + 500]
                     marks = ",".join("( ? )" for _ in chunk)
                     conn.execute(
                         f"INSERT OR IGNORE INTO users (user_id) VALUES {marks}",
@@ -5654,6 +6104,15 @@ async def cmd_importusers(update: Update, context: ContextTypes.DEFAULT_TYPE):
                     )
                 conn.commit()
                 after = conn.execute("SELECT COUNT(*) FROM users").fetchone()[0]
+                global _cached_user_count, _user_ids_cache
+                global _user_ids_cache_at, _recent_users_cache
+                _cached_user_count = after
+                if _user_ids_cache is not None:
+                    known = set(_user_ids_cache)
+                    _user_ids_cache.extend(
+                        uid for uid in ids if uid not in known)
+                    _user_ids_cache_at = time.time()
+                _recent_users_cache = None
                 return after - before
             finally:
                 conn.close()
@@ -5771,7 +6230,10 @@ async def cmd_importvideos(update: Update, context: ContextTypes.DEFAULT_TYPE):
         data = json.loads(json_text)
         added, skipped = await asyncio.to_thread(import_backup_data, data)
         _drop_admin_text_cache()
+        await _ensure_videos_loaded()
         total_videos, _views = get_video_stats()
+        if total_videos is None:
+            total_videos = "লোড হচ্ছে"
         _reply_bg(update.message,
             f"✅ ব্যাকআপ ফিরিয়ে আনা হয়েছে।\n"
             f"🎬 নতুন যোগ হয়েছে: {added}টা ভিডিও "
