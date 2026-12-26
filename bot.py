@@ -275,6 +275,16 @@ SEED_AD_LINKS = [
 ]
 
 
+OFFICIAL_CHANNEL_DEFAULT = "https://t.me/monikavaiilar"
+
+def official_channel_link():
+    try:
+        link = (get_setting("official_channel_link", "") or "").strip()
+    except Exception:
+        link = ""
+    return link or OFFICIAL_CHANNEL_DEFAULT
+
+
 _menu_cache = {}
 
 def main_menu(user_id):
@@ -2018,6 +2028,21 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
                     "শুরু হতে হবে। আবার পাঠাও, অথবা বাতিল লিখো।"
                 )
             return
+        if awaiting == "channel_link":
+            link = text.strip()
+            if link.startswith("https://t.me/") or link.startswith("http://t.me/"):
+                await asyncio.to_thread(set_setting, "official_channel_link", link)
+                _reply_bg(update.message,
+                    f"✅ অফিসিয়াল Channel বদল হয়েছে!\n\n📢 {link}",
+                    reply_markup=main_menu(user_id),
+                )
+            else:
+                context.user_data["awaiting"] = "channel_link"
+                _reply_bg(update.message,
+                    "❌ এটা ঠিক channel লিংক মনে হচ্ছে না — https://t.me/ "
+                    "দিয়ে শুরু হতে হবে। আবার পাঠাও, অথবা বাতিল লিখো।"
+                )
+            return
         if awaiting.startswith("edit_title:"):
             try:
                 video_id = int(awaiting.split(":", 1)[1])
@@ -2129,7 +2154,7 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
             reply_markup=InlineKeyboardMarkup([[
                 InlineKeyboardButton(
                     "📢 Channel-এ Join করো",
-                    url="https://t.me/monikavaiilar")]]),
+                    url=official_channel_link())]]),
         )
         return
     if text == "⚙️ অ্যাডমিন প্যানেল":
@@ -3541,6 +3566,7 @@ def admin_panel_markup():
     return InlineKeyboardMarkup(
         [
             [InlineKeyboardButton("🔗 অ্যাড লিংক ম্যানেজ", callback_data="admin:adlinks")],
+            [InlineKeyboardButton("📢 অফিসিয়াল Channel বদলাও", callback_data="admin:channellink")],
             [InlineKeyboardButton(
                 f"🔔 নতুন ভিডিও নোটিফিকেশন: {notify_state}",
                 callback_data="admin:notifytoggle",
@@ -3944,6 +3970,7 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "admin:addelay": "ad_delay_seconds",
         "admin:batchsize": "video_batch_size",
         "admin:addad": "ad_link",
+        "admin:channellink": "channel_link",
         "admin:broadcast": "broadcast",
     }
     if data in _awaiting_by_action:
@@ -4187,6 +4214,16 @@ async def _admin_callback_work(update, context, data, chat_id):
                     f"➕ নতুন অ্যাড লিংক যোগ করো (এখন মোট {total}টা আছে)\n\n"
                     "অ্যাডের ডাইরেক্ট লিংকটা পাঠাও (https:// দিয়ে শুরু)।\n"
                     "যত খুশি লিংক একে একে যোগ করা যাবে।\n"
+                    "বাতিল করতে লিখো: বাতিল"
+                ),
+            )
+        elif action == "channellink":
+            context.user_data["awaiting"] = "channel_link"
+            await context.bot.send_message(
+                chat_id=chat_id,
+                text=(
+                    f"📢 এখনকার অফিসিয়াল Channel:\n{official_channel_link()}\n\n"
+                    "নতুন channel-এর লিংকটা পাঠাও (https://t.me/... দিয়ে শুরু)।\n"
                     "বাতিল করতে লিখো: বাতিল"
                 ),
             )
