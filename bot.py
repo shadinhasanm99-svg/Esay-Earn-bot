@@ -130,6 +130,8 @@ import sys
 import re
 import secrets
 import shutil
+import socket
+import urllib.request
 import sqlite3
 import tempfile
 import threading
@@ -158,6 +160,12 @@ from telegram import (
     Update,
     WebAppInfo,
 )
+try:
+    import httpx
+    from telegram.request import HTTPXRequest
+except ImportError:  # httpx PTB-র সাথেই আসে; না থাকলে builder-এর default চলবে
+    httpx = None
+    HTTPXRequest = None
 from telegram.ext import (
     ApplicationBuilder,
     CallbackQueryHandler,
@@ -733,7 +741,8 @@ def _ensure_pool():
     with _db_pool_lock:
         while len(_db_pool) < _pool_size():
             _db_pool.append(
-                {"conn": None, "is_turso": False, "lock": threading.Lock()}
+                {"conn": None, "is_turso": False, "lock": threading.Lock(),
+                 "last_used": 0.0}
             )
         return list(_db_pool)
 
@@ -807,6 +816,23 @@ def _run_db_on_slot(slot, method, sql, params):
     স্লটের লক ডাকার আগেই ধরা থাকে।"""
     global _turso_unreachable, _turso_unreachable_at
     conn = _slot_conn(slot)
+    # অনেকক্ষণ idle থাকলে Turso কানেকশন মরে থাকতে পারে —
+    # প্রথম আসল query-তেই ঝুলে না থেকে আগে ছোট্ট SELECT 1
+    # দিয়ে যাচাই করো; মরা হলে ফেলে নতুন কানেকশন খোলো।
+    # (self-warm প্রতি ৪ মিনিটে এটা আগেই করে রাখে, তাই
+    # সাধারণত এই probe লাগেই না।)
+    _idle = time.time() - float(slot.get("last_used") or 0)
+    if (slot["is_turso"] and slot.get("last_used") and _idle > 180
+            and not str(sql).strip().upper().startswith("SELECT 1")):
+        try:
+            conn.execute("SELECT 1").fetchone()
+        except Exception as exc:
+            logger.warning(
+                "Turso idle connection stale (%s) — reconnect korchi", exc)
+            _drop_slot_conn(slot)
+            conn, is_turso = _open_connection()
+            slot["conn"], slot["is_turso"] = conn, is_turso
+    slot["last_used"] = time.time()
     try:
         if params is None:
             return getattr(conn, method)(sql)
@@ -934,6 +960,7 @@ class _SharedConnection:
                     slot["conn"].rollback()
                 except Exception:
                     pass
+            slot["last_used"] = time.time()
             slot["lock"].release()
 
 
@@ -3447,6 +3474,8 @@ async def _post_init(application):
         _load_log_loop())
     application.bot_data["freeze_watchdog"] = asyncio.create_task(
         _freeze_watchdog_loop())
+    application.bot_data["self_warm"] = asyncio.create_task(
+        _self_warm_loop(application))
     threading.Thread(target=preload_caches, daemon=True).start()
     _start_admin_text_refresh()
 
@@ -3492,6 +3521,110 @@ async def _load_log_loop():
                 len(_track_queue))
         except Exception:
             pass
+
+
+# ---------------- Self-warm (2026-12-27) ----------------
+# অভিযোগ: পরপর কমান্ড ঠিক চলে, কিন্তু কিছুক্ষণ বের হয়ে ফিরে
+# এলে প্রথম কমান্ড আটকে অনেক পরে জবাব আসে। কারণ তিনটা:
+# (১) Render free ~১৫ মিনিট inbound HTTP না পেলে ঘুমিয়ে যায়,
+# জাগতে ৩০-৫০ সেকেন্ড; (২) idle httpx/Turso কানেকশন মরে
+# থাকে, প্রথম ব্যবহারে timeout পর্যন্ত ঝুলে; (৩) ক্যাশ ঠান্ডা।
+# প্রতি ৪ মিনিটে হালকা warm: নিজের public URL-এ ping (ঘুম
+# আটকায়), bot.get_me() (Telegram কানেকশন গরম), থ্রেডে
+# SELECT 1 (Turso গরম/মরা হলে আগেই reconnect), ঠান্ডা ক্যাশ
+# ভরা। Event loop কখনো আটকায় না, সফল হলে লগও হয় না।
+SELF_WARM_SECONDS = 240
+_warm_last_warn = {}
+
+
+def _warm_warn(key, msg, *args):
+    """একই warm ব্যর্থতা বারবার লগে নয় — ৩০ মিনিটে একবার।"""
+    now = time.time()
+    if now - _warm_last_warn.get(key, 0) >= 1800:
+        _warm_last_warn[key] = now
+        logger.warning(msg, *args)
+
+
+def _warm_ping_own_url():
+    base = (os.environ.get("RENDER_EXTERNAL_URL") or "").strip()
+    if not base:
+        base = "https://esay-earn-bot-1.onrender.com"
+    req = urllib.request.Request(
+        base.rstrip("/") + "/",
+        headers={"User-Agent": "video-bot-self-warm"},
+    )
+    with urllib.request.urlopen(req, timeout=10) as resp:
+        resp.read(64)
+
+
+def _warm_db():
+    """একমাত্র Turso স্লট idle থাকলে SELECT 1 দিয়ে গরম রাখো।
+    স্লট ব্যস্ত থাকলে ছেড়ে দাও — কানেকশন তখন এমনিতেই সচল।
+    মরা কানেকশন পেলে ফেলে নতুন খোলো, যাতে ইউজারের প্রথম
+    কমান্ডকে reconnect-এর অপেক্ষা করতে না হয়।"""
+    slots = _ensure_pool()
+    if not slots:
+        return
+    slot = slots[0]
+    if not slot["lock"].acquire(blocking=False):
+        return
+    try:
+        if (slot["conn"] is not None
+                and time.time() - float(slot.get("last_used") or 0) < 120):
+            return  # সম্প্রতি ব্যবহার হয়েছে, গরমই আছে
+        try:
+            conn = _slot_conn(slot)
+            conn.execute("SELECT 1").fetchone()
+        except Exception as exc:
+            _warm_warn("db", "self-warm DB stale (%s) — reconnect", exc)
+            _drop_slot_conn(slot)
+            conn, is_turso = _open_connection()
+            slot["conn"], slot["is_turso"] = conn, is_turso
+            conn.execute("SELECT 1").fetchone()
+        slot["last_used"] = time.time()
+    finally:
+        slot["lock"].release()
+
+
+def _warm_caches():
+    """শুধু ঠান্ডা ক্যাশ ভরো — গরম ক্যাশ প্রতি ৪ মিনিটে আবার
+    বানানো 0.15 CPU-তে অকারণ খরচ। থ্রেড থেকে চলে।"""
+    if _settings_cache is None:
+        _load_settings_cache()
+    if _videos_cache is None:
+        get_all_videos()
+    if _ad_links_cache is None:
+        get_ad_links()  # পেছনে ভরার কাজ শুরু করে দেয়
+    if _panel_cache is None:
+        fn = globals().get("_rebuild_panel_cache")
+        if fn is not None:
+            fn()
+
+
+def _warm_once():
+    """থ্রেডে চলে: ping + DB + ক্যাশ। কোনোটা ব্যর্থ হলেও
+    বাকিগুলো চলবে, লগ ৩০ মিনিটে সর্বোচ্চ একবার।"""
+    for key, fn in (("ping", _warm_ping_own_url),
+                    ("db", _warm_db),
+                    ("cache", _warm_caches)):
+        try:
+            fn()
+        except Exception as exc:
+            _warm_warn(key, "self-warm %s failed: %s", key, exc)
+
+
+async def _self_warm_loop(application):
+    while True:
+        await asyncio.sleep(SELF_WARM_SECONDS)
+        try:
+            # Telegram API কানেকশন গরম রাখো — idle-এ মরে থাকলে
+            # প্রথম জবাবটাই timeout পর্যন্ত ঝুলত। ৪ মিনিটে একটা
+            # get_me API সীমার কাছে কিছুই না।
+            await asyncio.wait_for(application.bot.get_me(), timeout=15)
+        except Exception as exc:
+            _warm_warn("telegram", "self-warm get_me failed: %s", exc)
+        threading.Thread(
+            target=_warm_once, daemon=True, name="self-warm").start()
 
 
 async def _send_all_watch_videos_inner(bot, chat_id, message_ids=None,
@@ -5680,20 +5813,65 @@ def main():
     # কমান্ড (যেমন /exportusers) লাইনে আটকে থাকবে না। ডাউনলোড
     # আগের মতোই একবারে একটা হয় (_download_lock), ডেটাবেসের
     # কাজ লক দিয়ে সুরক্ষিত।
-    application = (
+    builder = (
         ApplicationBuilder()
         .token(BOT_TOKEN)
         .concurrent_updates(32)  # 128টা handler 0.15 CPU-তে সবাইকে ধীর করে; handler এমনিতেই জবাব পেছনে পাঠায়
-        .connection_pool_size(40)  # album/broadcast/delete মিলিয়ে 32 ভরে গেলে panel-এর জবাব pool_timeout-এ মরে যেত
-        .read_timeout(20)
-        .write_timeout(40)
-        .connect_timeout(10)
-        .pool_timeout(10)
         # চালু হলেই pending_deletes sweeper: restart-এর আগে রয়ে
         # যাওয়া মেয়াদ-পেরোনো চ্যাট কপি সাথে সাথে মুছে যায়।
         .post_init(_post_init)
-        .build()
     )
+    if httpx is not None and HTTPXRequest is not None:
+        # Idle-এর পর প্রথম কমান্ড আটকানোর এক কারণ মরা httpx
+        # কানেকশন: keepalive_expiry=30s মানে ৩০ সেকেন্ডের বেশি
+        # idle কানেকশন pool নিজেই ফেলে দেয়, মরা কানেকশনে
+        # ঝুলে থাকতে হয় না। connect/pool timeout ছোট, যাতে
+        # সমস্যা হলে দ্রুত ব্যর্থ হয়ে retry-তে নতুন কানেকশনে
+        # জবাব যায়। TCP keepalive-ও চালু।
+        _sock_opts = [(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)]
+        for _opt, _val in (("TCP_KEEPIDLE", 60), ("TCP_KEEPINTVL", 20),
+                           ("TCP_KEEPCNT", 3)):
+            if hasattr(socket, _opt):
+                _sock_opts.append(
+                    (socket.IPPROTO_TCP, getattr(socket, _opt), _val))
+        builder = builder.request(HTTPXRequest(
+            connection_pool_size=40,  # album/broadcast/delete মিলিয়ে 32 ভরে গেলে panel-এর জবাব pool_timeout-এ মরে যেত
+            read_timeout=20,
+            write_timeout=40,
+            media_write_timeout=40,
+            connect_timeout=5,
+            pool_timeout=5,
+            socket_options=_sock_opts,
+            httpx_kwargs={"limits": httpx.Limits(
+                max_connections=40,
+                max_keepalive_connections=20,
+                keepalive_expiry=30.0,
+            )},
+        )).get_updates_request(HTTPXRequest(
+            # Long-poll-এর আলাদা ছোট pool: জবাব পাঠানোর pool
+            # ভরে গেলেও update আসা আটকাবে না, আর উল্টোটাও না।
+            connection_pool_size=2,
+            read_timeout=30,
+            write_timeout=10,
+            connect_timeout=5,
+            pool_timeout=5,
+            socket_options=_sock_opts,
+            httpx_kwargs={"limits": httpx.Limits(
+                max_connections=2,
+                max_keepalive_connections=2,
+                keepalive_expiry=60.0,
+            )},
+        ))
+    else:
+        builder = (
+            builder
+            .connection_pool_size(40)
+            .read_timeout(20)
+            .write_timeout(40)
+            .connect_timeout(5)
+            .pool_timeout(5)
+        )
+    application = builder.build()
     def _timed(name, func):
         async def _wrap(update, context):
             _t0 = time.time()
@@ -5750,7 +5928,12 @@ def main():
         MessageHandler(filters.ALL & ~filters.StatusUpdate.ALL, _timed("unknown", handle_unknown))
     )
     logger.info("%s cholche...", BOT_NAME)
-    application.run_polling()
+    # timeout=10 long-poll: update এলেই সাথে সাথে ফেরে, idle-এ
+    # ১০ সেকেন্ড পরপর নতুন poll — প্রথম কমান্ড poll-এর জন্য
+    # অপেক্ষা করে না। bootstrap_retries: চালুর মুহূর্তে নেট
+    # ঝামেলা হলে crash না করে আবার চেষ্টা।
+    application.run_polling(
+        poll_interval=0.0, timeout=10, bootstrap_retries=3)
 
 
 if __name__ == "__main__":
