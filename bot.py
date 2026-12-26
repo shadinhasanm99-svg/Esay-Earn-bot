@@ -1567,6 +1567,7 @@ async def _new_video_notify_worker(bot):
     অন্য কমান্ডও আটকায় না (background task)।
     """
     global _new_video_notify_task, _pending_new_video_since
+    global _new_video_notify_deadline
     attempts = 0
     try:
         while _pending_new_video_titles:
