@@ -1417,7 +1417,7 @@ def get_user_count():
 
 def get_recent_users(limit=20):
     if (_recent_users_cache is not None
-            and time.time() - _recent_users_cache_at < 300):
+            and time.time() - _recent_users_cache_at < 20):
         return list(_recent_users_cache[1][:limit])
     conn = db_connect()
     try:
@@ -2654,7 +2654,8 @@ _admin_text_cache = {}
 _admin_text_refreshing = set()
 _admin_text_lock = threading.Lock()
 _admin_refresh_started = False
-ADMIN_TEXT_REFRESH_SECONDS = 300  # প্রতি 20s-এ 2 Turso query একমাত্র স্লটে চাপ দিত; Stats 60s-এর মধ্যে হালনাগাদ
+ADMIN_TEXT_REFRESH_SECONDS = 25  # পেছনে ঘন ঘন refresh: প্রথম চাপেই আসল হিসাব
+ADMIN_TEXT_FRESH_SECONDS = 30  # এর বেশি পুরনো হলে চাপের সময়ই fresh বানাও
 
 STATS_LOADING_TEXT = (
     "⏳ Stats লোড হচ্ছে — হিসাব তৈরি হলেই আসল সংখ্যা দেখাবে।\n"
@@ -2674,6 +2675,23 @@ def _admin_builder(key):
     return _ADMIN_BUILDERS.get(key)
 
 
+_admin_build_locks = {k: threading.Lock() for k in ("stats", "users")}
+
+
+def _build_admin_text_fresh(key, builder):
+    """একই key-র build একটাই চলবে; পেছনের refresh এইমাত্র শেষ
+    হলে তার ফলই নাও, নাহলে এখনই fresh বানাও (stale নয়)।"""
+    with _admin_build_locks[key]:
+        with _admin_text_lock:
+            hit = _admin_text_cache.get(key)
+        if hit and time.time() - hit[0] < 10:
+            return hit[1]
+        value = builder()
+        with _admin_text_lock:
+            _admin_text_cache[key] = (time.time(), value)
+        return value
+
+
 def _refresh_admin_text_bg(key):
     """একটা admin text পেছনে নতুন করো; ব্যর্থ হলে আগেরটাই থাকে।"""
     with _admin_text_lock:
@@ -2685,9 +2703,7 @@ def _refresh_admin_text_bg(key):
             builder = _admin_builder(key)
             if builder is None:
                 return
-            value = builder()
-            with _admin_text_lock:
-                _admin_text_cache[key] = (time.time(), value)
+            _build_admin_text_fresh(key, builder)
         except Exception as exc:
             logger.warning("admin cache %s failed: %s", key, exc)
         finally:
@@ -2730,9 +2746,7 @@ def _admin_text_refresh_loop():
                 continue
             _t0 = time.time()
             try:
-                value = builder()
-                with _admin_text_lock:
-                    _admin_text_cache[key] = (time.time(), value)
+                _build_admin_text_fresh(key, builder)
             except Exception as exc:
                 missing = True
                 logger.warning(
@@ -2759,7 +2773,7 @@ def _admin_text_refresh_loop():
             time.sleep(10)
         else:
             wait = ADMIN_TEXT_REFRESH_SECONDS - (time.time() - min(stamps))
-            time.sleep(max(10, min(ADMIN_TEXT_REFRESH_SECONDS, wait)))
+            time.sleep(max(5, min(ADMIN_TEXT_REFRESH_SECONDS, wait)))
 
 
 def _start_admin_text_refresh():
@@ -2776,24 +2790,22 @@ def _start_admin_text_refresh():
                 ADMIN_TEXT_REFRESH_SECONDS)
 
 
-def _cached_admin_text(key, builder, ttl=20):
-    now = time.time()
+def _cached_admin_text(key, builder, ttl=ADMIN_TEXT_FRESH_SECONDS):
+    """তাজা (<=30s) হলে cache, পুরনো হলে এখনই fresh বানিয়ে দাও।
+    আগের হিসাব দেখিয়ে পেছনে refresh (stale) আর নয়। থ্রেডে চলে,
+    হিসাব memory cache + একটাই হালকা query বলে ১ সেকেন্ডের মধ্যে।"""
     with _admin_text_lock:
         hit = _admin_text_cache.get(key)
-    if hit and now - hit[0] < ttl:
-        return hit[1]
-    if hit:
-        _refresh_admin_text_bg(key)
+    if hit and time.time() - hit[0] <= ttl:
         return hit[1]
     try:
-        value = builder()
+        return _build_admin_text_fresh(key, builder)
     except Exception as exc:
         logger.warning("admin cache %s not ready: %s", key, exc)
+        if hit:
+            return hit[1]  # DB ব্যর্থ হলে শেষ জানা হিসাবই
         return (STATS_LOADING_TEXT if key == "stats"
                 else USERS_LOADING_TEXT)
-    with _admin_text_lock:
-        _admin_text_cache[key] = (time.time(), value)
-    return value
 
 
 _admin_drop_last = 0.0
@@ -2807,7 +2819,7 @@ def _drop_admin_text_cache():
         for key, (_ts, value) in list(_admin_text_cache.items()):
             _admin_text_cache[key] = (0.0, value)
     now = time.time()
-    if now - _admin_drop_last < 30:
+    if now - _admin_drop_last < 5:
         return
     _admin_drop_last = now
     for key in ("stats", "users"):
@@ -2815,13 +2827,11 @@ def _drop_admin_text_cache():
 
 
 def _admin_text_cached_only(key):
-    """Cache থাকলে সাথে সাথে (পুরনো হলেও, পেছনে refresh চলবে);
-    না থাকলে None — ডাকার জায়গা thread-এ বানাবে/loading দেবে।"""
+    """শুধু তাজা cache-ই সাথে সাথে; পুরনো/না থাকলে None —
+    ডাকার জায়গা thread-এ fresh বানাবে। আগের হিসাব আর নয়।"""
     with _admin_text_lock:
         hit = _admin_text_cache.get(key)
-    if hit:
-        if time.time() - hit[0] >= 20:
-            _refresh_admin_text_bg(key)
+    if hit and time.time() - hit[0] <= ADMIN_TEXT_FRESH_SECONDS:
         return hit[1]
     return None
 
@@ -4714,7 +4724,7 @@ def _stats_counts():
     global _last_known_pending_count, _last_known_pending_at
     if (_cached_user_count is not None
             and _last_known_pending_count is not None
-            and time.time() - _last_known_pending_at < 60):
+            and time.time() - _last_known_pending_at < 15):
         return _cached_user_count, _last_known_pending_count
     conn = db_connect()
     try:
@@ -4797,7 +4807,7 @@ def _build_users_text():
     global _cached_user_count
     global _recent_users_cache, _recent_users_cache_at
     if (_recent_users_cache is not None
-            and time.time() - _recent_users_cache_at < 300):
+            and time.time() - _recent_users_cache_at < 20):
         total, rows = _recent_users_cache
     else:
         conn = db_connect()
