@@ -2789,7 +2789,7 @@ async def send_watch_buttons(bot, chat_id, total=None, note=None,
     if note:
         text = note + "\n\n" + text
     old_id = _watch_buttons_messages.pop(chat_id, None)
-    if old_id and old_id not in _buttons_with_expiry:
+    if old_id and (chat_id, old_id) not in _buttons_with_expiry:
         # মেয়াদওয়ালা (আগের ব্যাচের) বাটন এখন মোছা হবে না —
         # ওটা ওই ব্যাচের ৫ মিনিট শেষেই মুছবে, ভিডিওগুলোর সাথে।
         queue_forget_pending_deletes( chat_id, [old_id])
@@ -2803,7 +2803,7 @@ async def send_watch_buttons(bot, chat_id, total=None, note=None,
     )
     _watch_buttons_messages[chat_id] = message.message_id
     if delete_at is not None:
-        _buttons_with_expiry.add(message.message_id)
+        _buttons_with_expiry.add((chat_id, message.message_id))
         queue_pending_deletes( chat_id, [message.message_id], delete_at)
         _schedule_delayed_delete(
             bot, chat_id, [message.message_id], delete_at
@@ -2842,7 +2842,6 @@ async def show_video_play_prompt(send_func):
 PENDING_DELETE_SWEEP_SECONDS = 15
 _album_send_semaphore = None  # একসাথে বেশি অ্যালবাম পাঠালে flood হয়
 _delete_claimed = set()  # একই কপি দুইবার মোছার চেষ্টা বন্ধ
-_delete_db_claimed = set()  # sweeper একবারে হিসাব থেকে সরিয়েছে
 
 
 def record_pending_deletes(chat_id, message_ids, delete_at):
@@ -2918,7 +2917,7 @@ def _pending_ops_worker():
     # মেসেজের record/forget বারবার এলে শেষটাই থাকে। একটাই
     # Turso কানেকশন, একটাই commit — user reply আটকায় না।
     while True:
-        time.sleep(1.0)
+        time.sleep(0.25)
         with _pending_ops_lock:
             ops = _pending_ops[:]
             del _pending_ops[:]
@@ -2963,7 +2962,13 @@ def _pending_ops_worker():
             finally:
                 conn.close()
         except Exception as exc:
-            logger.warning("pending ops flush failed: %s", exc)
+            # লেখা ব্যর্থ হলে হিসাব ফেলে দেওয়া যাবে না — লাইনের
+            # সামনে ফিরিয়ে দাও, পরের চক্রে আবার চেষ্টা হবে।
+            # (আগে এখানে ops হারিয়ে যেত, কপি আর মুছত না।)
+            logger.warning("pending ops flush failed, will retry: %s", exc)
+            with _pending_ops_lock:
+                _pending_ops[:0] = ops
+            time.sleep(2.0)
 
 
 def _queue_pending_op(op):
@@ -3005,7 +3010,7 @@ def get_due_pending_deletes(now=None):
     conn = db_connect()
     try:
         return conn.execute(
-            "SELECT chat_id, message_id FROM pending_deletes "
+            "SELECT chat_id, message_id, delete_at FROM pending_deletes "
             "WHERE delete_at <= ? ORDER BY delete_at LIMIT 3000",
             (float(now),),
         ).fetchall()
@@ -3046,90 +3051,85 @@ def _delete_is_permanent_failure(exc):
 
 
 async def _delete_one_chat_message(bot, chat_id, message_id):
-    """একটা চ্যাট কপি মোছো; হয়ে গেলে/আর সম্ভব না হলে হিসাব সরাও।
-
-    সাময়িক সমস্যা (নেট/Flood) হলে হিসাবটা থেকে যায় — sweeper
-    পরে আবার চেষ্টা করবে। Returns True যদি কাজ শেষ হয়ে থাকে।
-    """
+    """একটা চ্যাট কপি মোছো। হিসাব (pending row) মোছা হয় শুধু
+    delete নিশ্চিত হলে বা আর সম্ভব না হলে — আগে হিসাব সরিয়ে
+    delete করা হতো, মাঝপথে fail/crash হলে কপি রয়ে যেত।
+    সাময়িক সমস্যায় হিসাব থেকে যায়, sweeper আবার চেষ্টা করে।"""
     claim = (chat_id, message_id)
     if claim in _delete_claimed:
         return True
     _delete_claimed.add(claim)
-    # হিসাব থেকে সরানো (claim) sweeper একবারে সবগুলোর জন্য
-    # করে; এখানে শুধু তখনই আলাদা করে মোছা হয় যখন সরাসরি
-    # ডাকা হয় (সেশনের মেয়াদ শেষে)। claim আগেই হয়ে থাকলে
-    # ডেটাবেসে আর যাওয়ার দরকার নেই।
-    if claim not in _delete_db_claimed:
-        queue_forget_pending_deletes( chat_id, [message_id])
     try:
         await bot.delete_message(chat_id=chat_id, message_id=message_id)
     except Exception as exc:
         if _delete_is_permanent_failure(exc):
+            queue_forget_pending_deletes(chat_id, [message_id])
             return True
         if not _is_network_error(exc):
             logger.warning("Watch message delete failed chat=%s msg=%s: %s", chat_id, message_id, exc)
-        # সাময়িক সমস্যা হলে ১ মিনিট পর আবার চেষ্টার জন্য ফিরিয়ে রাখো।
-        _delete_claimed.discard(claim)
-        _delete_db_claimed.discard(claim)
-        queue_pending_deletes( chat_id, [message_id], time.time() + 60
-        )
+        queue_pending_deletes(chat_id, [message_id], time.time() + 60)
         return False
+    finally:
+        _delete_claimed.discard(claim)
+    queue_forget_pending_deletes(chat_id, [message_id])
     return True
 
 
 async def _bulk_delete(bot, chat_id, message_ids):
     """এক চ্যাটের অনেক মেসেজ একটাই API call-এ মোছো
-    (deleteMessages, সর্বোচ্চ ১০০টা)। আগে প্রতি মেসেজে আলাদা
-    call ছিল — ২০ ভিডিওর ব্যাচ মানেই ২২টা call, peak-এ
-    হাজার হাজার delete call-এ বাটনের জবাব আটকে যেত।
-    Returns True হলে শেষ; সাময়িক সমস্যায় False (পরে আবার)।"""
+    (deleteMessages, সর্বোচ্চ ১০০টা)।
+    Returns ব্যর্থ id-র list (খালি = সব শেষ)। Bulk call একটা
+    খারাপ id-র জন্য আটকে গেলে (আগেই মোছা/৪৮ ঘণ্টার বেশি
+    পুরনো) পুরো ব্যাচ বাদ না দিয়ে একটা একটা করে চেষ্টা হয় —
+    যেগুলো মোছা যায় মুছবে, স্থায়ী ব্যর্থগুলো শেষ বলে ধরা হয়,
+    সাময়িক ব্যর্থগুলো ফেরত যায় পরে আবার চেষ্টার জন্য।"""
     ids = [int(m) for m in message_ids if m]
+    failed = []
     if not ids:
-        return True
+        return failed
     delete_many = getattr(bot, "delete_messages", None)
+
+    async def _one_by_one(chunk):
+        bad = []
+        for mid in chunk:
+            try:
+                await bot.delete_message(chat_id=chat_id, message_id=mid)
+            except Exception as exc:
+                if not _delete_is_permanent_failure(exc):
+                    bad.append(mid)
+        return bad
+
     for k in range(0, len(ids), 100):
         chunk = ids[k:k + 100]
+        if delete_many is None or len(chunk) == 1:
+            failed.extend(await _one_by_one(chunk))
+            continue
         try:
-            if delete_many is not None and len(chunk) > 1:
-                await delete_many(chat_id=chat_id, message_ids=chunk)
-            else:
-                for mid in chunk:
-                    await bot.delete_message(chat_id=chat_id, message_id=mid)
+            await delete_many(chat_id=chat_id, message_ids=chunk)
+            continue
         except Exception as exc:
-            if _delete_is_permanent_failure(exc):
-                continue
             wait = getattr(exc, "retry_after", None)
             if wait is not None:
                 await asyncio.sleep(min(float(wait) + 0.5, 30))
                 try:
-                    if delete_many is not None and len(chunk) > 1:
-                        await delete_many(chat_id=chat_id, message_ids=chunk)
-                    else:
-                        for mid in chunk:
-                            await bot.delete_message(
-                                chat_id=chat_id, message_id=mid)
+                    await delete_many(chat_id=chat_id, message_ids=chunk)
                     continue
                 except Exception:
-                    return False
+                    failed.extend(chunk)
+                    continue
             if _is_network_error(exc):
-                return False
-            # একটা মেসেজের জন্য পুরো bulk আটকে গেলে একটা একটা
-            # করে চেষ্টা — যেগুলো মোছা যায় মুছুক।
-            ok = True
-            for mid in chunk:
-                try:
-                    await bot.delete_message(chat_id=chat_id, message_id=mid)
-                except Exception as exc2:
-                    if not _delete_is_permanent_failure(exc2):
-                        ok = False
-            if not ok:
-                return False
-    return True
+                failed.extend(chunk)
+                continue
+            # একটা খারাপ id পুরো bulk আটকেছে — একটা একটা করে।
+            failed.extend(await _one_by_one(chunk))
+    return failed
 
 
 async def _delete_chat_messages(bot, chat_id, message_ids):
-    """চ্যাটে পাঠানো কপিগুলো মোছো (bulk, এক call)। ডেটাবেসের
-    ভিডিও মোছা হয় না। বাটনের জবাব বাকি থাকলে সরে দাঁড়ায়।"""
+    """চ্যাটে পাঠানো কপিগুলো মোছো (bulk)। হিসাব সরানো হয় শুধু
+    delete নিশ্চিত হওয়ার পর; ব্যর্থগুলোর হিসাব ১ মিনিট পরের
+    জন্য ফিরিয়ে রাখা হয় যাতে sweeper আবার চেষ্টা করে।
+    মাঝপথে crash হলেও হিসাব থেকে যায় — পরের sweeper মুছবে।"""
     ids = [m for m in dict.fromkeys(message_ids) if m]
     fresh = []
     for message_id in ids:
@@ -3140,21 +3140,32 @@ async def _delete_chat_messages(bot, chat_id, message_ids):
         fresh.append(message_id)
     if not fresh:
         return
-    queue_forget_pending_deletes(chat_id, fresh)
-    await _yield_to_interactive()
-    async with _get_delete_semaphore():
-        ok = await _bulk_delete(bot, chat_id, fresh)
-    for message_id in fresh:
-        _delete_claimed.discard((chat_id, message_id))
-        _delete_db_claimed.discard((chat_id, message_id))
-        _buttons_with_expiry.discard(message_id)
-    if not ok:
-        queue_pending_deletes(chat_id, fresh, time.time() + 60)
+    try:
+        await _yield_to_interactive()
+        async with _get_delete_semaphore():
+            failed = await _bulk_delete(bot, chat_id, fresh)
+    except Exception as exc:
+        logger.warning("delete chat messages failed: %s", exc)
+        failed = fresh
+    finally:
+        for message_id in fresh:
+            _delete_claimed.discard((chat_id, message_id))
+    done = [m for m in fresh if m not in set(failed)]
+    if done:
+        queue_forget_pending_deletes(chat_id, done)
+        for message_id in done:
+            _buttons_with_expiry.discard((chat_id, message_id))
+    if failed:
+        queue_pending_deletes(chat_id, failed, time.time() + 60)
 
 
 async def sweep_pending_deletes(bot, now=None):
-    """মেয়াদ পেরোনো চ্যাট কপি মোছো — চ্যাট অনুযায়ী bulk
-    (এক চ্যাট = এক API call), বাটনের জবাবকে আগে যেতে দিয়ে।"""
+    """মেয়াদ পেরোনো চ্যাট কপি মোছো — চ্যাট অনুযায়ী bulk।
+    হিসাব আগে মোছা হয় না: delete নিশ্চিত হলেই row সরবে,
+    ব্যর্থ হলে ১ মিনিট পিছিয়ে আবার চেষ্টা। ৪৮ ঘণ্টার বেশি
+    পুরনো হিসাব Telegram আর মুছতে দেয় না — সেগুলো ফেলে দাও।"""
+    if now is None:
+        now = time.time()
     due = await asyncio.to_thread(get_due_pending_deletes, now)
     if not due:
         try:
@@ -3163,48 +3174,43 @@ async def sweep_pending_deletes(bot, now=None):
             pass
         return 0
     logger.debug("pending_deletes sweep: %s due", len(due))
-
-    def _bulk_claim():
-        conn = db_connect()
-        try:
-            for i in range(0, len(due), 100):
-                chunk = due[i:i + 100]
-                marks = ",".join("(?, ?)" for _ in chunk)
-                flat = [v for row in chunk for v in row]
-                conn.execute(
-                    "DELETE FROM pending_deletes WHERE "
-                    f"(chat_id, message_id) IN ({marks})",
-                    flat,
-                )
-            conn.commit()
-        finally:
-            conn.close()
-
-    try:
-        await asyncio.to_thread(_bulk_claim)
-    except Exception as exc:
-        logger.warning("bulk pending claim failed: %s", exc)
     by_chat = {}
-    for chat_id, message_id in due:
-        if (chat_id, message_id) in _delete_claimed:
+    too_old = {}
+    for row in due:
+        chat_id, message_id = row[0], row[1]
+        delete_at = row[2] if len(row) > 2 else now
+        if delete_at < now - 48 * 3600:
+            too_old.setdefault(chat_id, []).append(message_id)
             continue
+        if (chat_id, message_id) in _delete_claimed:
+            continue  # timer/session মোছার চেষ্টা করছে; row থাকল
         _delete_claimed.add((chat_id, message_id))
         by_chat.setdefault(chat_id, []).append(message_id)
+    for chat_id, ids in too_old.items():
+        queue_forget_pending_deletes(chat_id, ids)
     sem = _get_delete_semaphore()
     done = 0
 
     async def _one_chat(chat_id, ids):
         nonlocal done
-        await _yield_to_interactive()
-        async with sem:
-            ok = await _bulk_delete(bot, chat_id, ids)
-        for mid in ids:
-            _delete_claimed.discard((chat_id, mid))
-            _buttons_with_expiry.discard(mid)
-        if ok:
-            done += len(ids)
-        else:
-            queue_pending_deletes(chat_id, ids, time.time() + 60)
+        try:
+            await _yield_to_interactive()
+            async with sem:
+                failed = await _bulk_delete(bot, chat_id, ids)
+        except Exception as exc:
+            logger.warning("sweep delete failed chat=%s: %s", chat_id, exc)
+            failed = ids
+        finally:
+            for mid in ids:
+                _delete_claimed.discard((chat_id, mid))
+        ok_ids = [m for m in ids if m not in set(failed)]
+        if ok_ids:
+            done += len(ok_ids)
+            queue_forget_pending_deletes(chat_id, ok_ids)
+            for mid in ok_ids:
+                _buttons_with_expiry.discard((chat_id, mid))
+        if failed:
+            queue_pending_deletes(chat_id, failed, time.time() + 60)
 
     chats = list(by_chat.items())
     for i in range(0, len(chats), 50):
@@ -4451,15 +4457,16 @@ async def delete_last_broadcast(bot):
         by_chat.setdefault(chat_id, []).append(message_id)
     sem = _get_delete_semaphore()
 
+    failed_refs = []
+
     async def _del_chat(chat_id, ids):
         nonlocal deleted, failed
         await _yield_to_interactive()
         async with sem:
-            ok = await _bulk_delete(bot, chat_id, ids)
-        if ok:
-            deleted += len(ids)
-        else:
-            failed += len(ids)
+            bad = await _bulk_delete(bot, chat_id, ids)
+        deleted += len(ids) - len(bad)
+        failed += len(bad)
+        failed_refs.extend((chat_id, mid) for mid in bad)
 
     chats = list(by_chat.items())
     for i in range(0, len(chats), 50):
@@ -4469,12 +4476,27 @@ async def delete_last_broadcast(bot):
         )
 
     def _clear():
+        # শুধু যেগুলো সত্যিই মোছা হয়েছে সেগুলোর হিসাব সরাও;
+        # ব্যর্থগুলো থেকে যাক যাতে আবার চাপলে চেষ্টা হয়।
         conn = db_connect()
         try:
-            conn.execute(
-                "DELETE FROM broadcast_messages WHERE batch_id = ?",
-                (batch_id,),
-            )
+            if not failed_refs:
+                conn.execute(
+                    "DELETE FROM broadcast_messages WHERE batch_id = ?",
+                    (batch_id,),
+                )
+            else:
+                keep = set(failed_refs)
+                gone = [r for r in refs if (r[0], r[1]) not in keep]
+                for i in range(0, len(gone), 100):
+                    chunk = gone[i:i + 100]
+                    marks = ",".join("(?, ?)" for _ in chunk)
+                    flat = [v for row in chunk for v in row]
+                    conn.execute(
+                        "DELETE FROM broadcast_messages WHERE "
+                        f"batch_id = ? AND (chat_id, message_id) IN ({marks})",
+                        [batch_id] + flat,
+                    )
             conn.commit()
         finally:
             conn.close()
