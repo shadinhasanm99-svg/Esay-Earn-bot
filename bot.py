@@ -1878,6 +1878,22 @@ def _reply_bg(message, text, reply_markup=None, parse_mode=None):
     """জবাব পেছনে পাঠাও — handler সাথে সাথে ফেরে।"""
     _spawn(_reply_quiet(message, text, reply_markup, parse_mode))
 
+async def _confirm_and_delete_upload(bot, message, text, reply_markup=None):
+    """আপলোডের confirmation পাঠিয়ে অ্যাডমিনের পাঠানো ভিডিও
+    মেসেজটা চ্যাট history থেকে মুছে দাও — বাজে ভিডিও চ্যাটে
+    পড়ে থাকবে না। ভিডিওটা বটের লিস্টে জমা থাকবেই।"""
+    try:
+        await bot.send_message(
+            chat_id=message.chat_id, text=text, reply_markup=reply_markup)
+    except Exception as exc:
+        logger.warning("upload confirm send failed: %s", exc)
+    try:
+        await bot.delete_message(
+            chat_id=message.chat_id, message_id=message.message_id)
+    except Exception as exc:
+        logger.warning("upload message delete failed: %s", exc)
+
+
 async def _send_quiet(bot, chat_id, text, reply_markup=None):
     try:
         await bot.send_message(
@@ -3393,12 +3409,13 @@ async def handle_video_upload(update: Update, context: ContextTypes.DEFAULT_TYPE
                 f"ℹ️ এই ভিডিওটা আগেই লিস্টে আছে: #{old_id} — {old_title}"
             )
         else:
-            _reply_bg(message,
+            _spawn(_confirm_and_delete_upload(
+                context.bot, message,
                 "ℹ️ এই ভিডিওটা আগেই লিস্টে আছে, আবার যোগ করা হয়নি।\n\n"
                 f"🔢 নম্বর: #{old_id}\n"
                 f"🎬 নাম: {old_title}",
                 reply_markup=main_menu(user_id),
-            )
+            ))
         return
     if forwarded or in_group:
         # শেয়ার করা ভিডিও: সোর্স গ্রুপের ইনফো বাদ দিয়ে পরিষ্কার নাম।
@@ -3426,7 +3443,8 @@ async def handle_video_upload(update: Update, context: ContextTypes.DEFAULT_TYPE
             + notify_note
         )
     elif forwarded:
-        _reply_bg(message,
+        _spawn(_confirm_and_delete_upload(
+            context.bot, message,
             f"✅ অটো আপলোড হয়ে গেছে!\n\n"
             f"🔢 নম্বর: #{video_id}\n"
             f"🎬 নাম: {title}\n\n"
@@ -3434,9 +3452,10 @@ async def handle_video_upload(update: Update, context: ContextTypes.DEFAULT_TYPE
             "নাম বদলাতে বা ডিলিট করতে ⚙️ অ্যাডমিন প্যানেল → 🎬 ভিডিও ম্যানেজ।"
             + notify_note,
             reply_markup=main_menu(user_id),
-        )
+        ))
     else:
-        _reply_bg(message,
+        _spawn(_confirm_and_delete_upload(
+            context.bot, message,
             f"✅ ভিডিও জমা হয়েছে!\n\n"
             f"🔢 নম্বর: #{video_id}\n"
             f"🎬 নাম: {title}\n\n"
@@ -3444,7 +3463,7 @@ async def handle_video_upload(update: Update, context: ContextTypes.DEFAULT_TYPE
             "নাম বদলাতে বা ডিলিট করতে ⚙️ অ্যাডমিন প্যানেল → 🎬 ভিডিও ম্যানেজ।"
             + notify_note,
             reply_markup=main_menu(user_id),
-        )
+        ))
 
 
 # ---------------- অ্যাডমিন প্যানেল ----------------
