@@ -118,11 +118,15 @@ Render FREE Web Service-এ চলে: $PORT-এ Flask health server।
 """
 
 import asyncio
+import gc
 import html
 import http.client
 import json
 import logging
+import logging.handlers
 import os
+import queue as _queue
+import sys
 import re
 import secrets
 import shutil
@@ -163,10 +167,26 @@ from telegram.ext import (
     filters,
 )
 
-logging.basicConfig(
-    format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
-    level=logging.INFO,
-)
+# Non-blocking logging (2026-12-27 freeze fix): stdout pipe
+# (Render log সংগ্রহ) ধীর/ভরা থাকলে সাধারণ StreamHandler-এর
+# write() যে থ্রেড লগ লিখছে তাকেই আটকে দিত — event loop থেকে
+# লগ হলে পুরো বট+health ৩০-৫০ সেকেন্ড চুপ, তারপর burst।
+# এখন লগ queue-তে যায়, আলাদা থ্রেড লেখে; queue ভরলে লগ
+# ফেলে দেয়, বট কখনো লগের জন্য থামে না।
+_log_queue = _queue.Queue(maxsize=2000)
+_log_handler = logging.handlers.QueueHandler(_log_queue)
+_log_handler.setFormatter(logging.Formatter(
+    "%(asctime)s - %(name)s - %(levelname)s - %(message)s"))
+logging.basicConfig(level=logging.INFO, handlers=[_log_handler])
+_log_listener = logging.handlers.QueueListener(
+    _log_queue, logging.StreamHandler(sys.stdout),
+    respect_handler_level=True)
+_log_listener.start()
+# 0.15 CPU: থ্রেডগুলোকে ঘন ঘন GIL ছাড়তে বলো, যাতে একটা
+# CPU-ভারী থ্রেড (Turso/yt-dlp) health+loop-কে অনাহারে না রাখে।
+sys.setswitchinterval(0.001)
+# GC pause কমাও: threshold বাড়িয়ে gen0 সংগ্রহ কম ঘন ঘন।
+gc.set_threshold(5000, 20, 20)
 logger = logging.getLogger(__name__)
 # httpx-এর INFO লগে বট টোকেনসহ পুরো URL ছাপা হয় — বন্ধ রাখো।
 logging.getLogger("httpx").setLevel(logging.WARNING)
@@ -498,7 +518,7 @@ def queue_mark_blocked(user_ids):
 
     def _worker():
         while True:
-            time.sleep(5)
+            time.sleep(15)
             with _blocked_mark_lock:
                 batch = list(_blocked_mark_queue)
                 _blocked_mark_queue.clear()
@@ -1055,7 +1075,7 @@ def _track_worker():
     """পেছনের থ্রেডে ইউজার লেখো — কমান্ডের জবাব আটকায় না।
     একসাথে জমা হলে একবারে লেখে (একটাই commit)।"""
     while True:
-        time.sleep(5.0)
+        time.sleep(10.0)
         with _track_queue_lock:
             batch = _track_queue[:]
             del _track_queue[:]
@@ -1325,22 +1345,31 @@ def get_videos_page(page):
 
 
 def _videos_rows_cached():
-    """ক্যাশের তালিকাটাই (কপি ছাড়া) — শুধু পড়ার জন্য।"""
+    """ক্যাশের তালিকাটাই (কপি ছাড়া) — শুধু পড়ার জন্য।
+
+    ক্যাশ ঠান্ডা থাকলে event loop-এ DB টানা যাবে না (একমাত্র
+    Turso স্লটের লাইনে পুরো বট আটকে যেত — freeze)। পেছনের
+    থ্রেডে ভরো, ততক্ষণ খালি তালিকা; preload সাধারণত আগেই
+    ভরে রাখে, তাই এটা শুধু অস্বাভাবিক মুহূর্তের জন্য।"""
     global _videos_cache
     if _videos_cache is None:
-        conn = db_connect()
-        try:
-            _videos_cache = [
-                tuple(row)
-                for row in conn.execute(
-                    "SELECT id, file_id, title, views, added_at, "
-                    "COALESCE(file_unique_id, '') FROM videos "
-                    "ORDER BY id DESC"
-                ).fetchall()
-            ]
-        finally:
-            conn.close()
-        _rebuild_video_index()
+        def _load():
+            global _videos_cache
+            conn = db_connect()
+            try:
+                _videos_cache = [
+                    tuple(row)
+                    for row in conn.execute(
+                        "SELECT id, file_id, title, views, added_at, "
+                        "COALESCE(file_unique_id, '') FROM videos "
+                        "ORDER BY id DESC"
+                    ).fetchall()
+                ]
+            finally:
+                conn.close()
+            _rebuild_video_index()
+        _refresh_cache_bg("videos-cold", _load)
+        return []
     return _videos_cache
 
 
@@ -1733,16 +1762,22 @@ def get_ad_links():
     """সব অ্যাড লিংক — মেমরি ক্যাশ থেকে, বদল হলে তবেই আবার পড়ে।"""
     global _ad_links_cache
     if _ad_links_cache is None:
-        conn = db_connect()
-        try:
-            _ad_links_cache = [
-                tuple(row)
-                for row in conn.execute(
-                    "SELECT id, url FROM ad_links ORDER BY id"
-                ).fetchall()
-            ]
-        finally:
-            conn.close()
+        # ঠান্ডা ক্যাশে event loop DB-র জন্য থামবে না — পেছনে
+        # ভরো (preload আগেই ভরে রাখে; এটা শুধু fallback)।
+        def _load():
+            global _ad_links_cache
+            conn = db_connect()
+            try:
+                _ad_links_cache = [
+                    tuple(row)
+                    for row in conn.execute(
+                        "SELECT id, url FROM ad_links ORDER BY id"
+                    ).fetchall()
+                ]
+            finally:
+                conn.close()
+        _refresh_cache_bg("ad_links-cold", _load)
+        return []
     return list(_ad_links_cache)
 
 
@@ -2230,7 +2265,7 @@ def start_health_server():
         return handle_play_token(token)
 
     thread = threading.Thread(
-        target=lambda: app.run(host="0.0.0.0", port=port, use_reloader=False),
+        target=lambda: app.run(host="0.0.0.0", port=port, use_reloader=False, threaded=True),
         daemon=True,
     )
     thread.start()
@@ -2364,7 +2399,7 @@ _admin_text_cache = {}
 _admin_text_refreshing = set()
 _admin_text_lock = threading.Lock()
 _admin_refresh_started = False
-ADMIN_TEXT_REFRESH_SECONDS = 60  # প্রতি 20s-এ 2 Turso query একমাত্র স্লটে চাপ দিত; Stats 60s-এর মধ্যে হালনাগাদ
+ADMIN_TEXT_REFRESH_SECONDS = 300  # প্রতি 20s-এ 2 Turso query একমাত্র স্লটে চাপ দিত; Stats 60s-এর মধ্যে হালনাগাদ
 
 def _admin_text_refresh_loop():
     """Stats/Users হিসাব পেছনে automatically আপডেট রাখো।
@@ -2378,12 +2413,18 @@ def _admin_text_refresh_loop():
             builder = globals().get(builder_name)
             if builder is None:
                 continue
+            _t0 = time.time()
             try:
                 value = builder()
                 with _admin_text_lock:
                     _admin_text_cache[key] = (time.time(), value)
             except Exception as exc:
                 logger.warning("admin auto-refresh %s failed: %s", key, exc)
+            _dt = time.time() - _t0
+            if _dt > 2:
+                logger.warning(
+                    "periodic slow: admin-refresh %s %.1fs", key, _dt)
+            time.sleep(2)  # দুই query-র মাঝে ফাঁক — DB স্লট ছাড়ো
         # প্যানেল + বাকি admin screen আগেই বানিয়ে রাখো, যাতে
         # চাপ দিলে কোনো DB/thread-এর জন্য অপেক্ষা না থাকে।
         for _fn_name in ("_rebuild_panel_cache", "_rebuild_admin_screens"):
@@ -2989,12 +3030,13 @@ def _pending_ops_worker():
     # মেসেজের record/forget বারবার এলে শেষটাই থাকে। একটাই
     # Turso কানেকশন, একটাই commit — user reply আটকায় না।
     while True:
-        time.sleep(1.0)
+        time.sleep(2.0)
         with _pending_ops_lock:
-            ops = _pending_ops[:]
-            del _pending_ops[:]
+            ops = _pending_ops[:400]
+            del _pending_ops[:400]
         if not ops:
             continue
+        _t0 = time.time()
         final = {}  # (chat_id, message_id) -> delete_at or None(forget)
         for op in ops:
             if op[0] == "record":
@@ -3041,6 +3083,11 @@ def _pending_ops_worker():
             with _pending_ops_lock:
                 _pending_ops[:0] = ops
             time.sleep(2.0)
+        _dt = time.time() - _t0
+        if _dt > 2:
+            logger.warning(
+                "periodic slow: pending-ops flush %s ops %.1fs",
+                len(ops), _dt)
 
 
 def _queue_pending_op(op):
@@ -3315,7 +3362,7 @@ async def sweep_pending_deletes(bot, now=None):
         *(_one_chat(c, ids) for c, ids in by_chat.items()),
         return_exceptions=True,
     )
-    if len(due) >= 200:
+    if len(due) >= 200 or time.time() - _t0 > 10:
         logger.info(
             "pending_deletes drain: due=%s done=%s chats=%s %.1fs",
             len(due), done, len(by_chat), time.time() - _t0,
@@ -3398,8 +3445,34 @@ async def _post_init(application):
     )
     application.bot_data["load_log"] = asyncio.create_task(
         _load_log_loop())
+    application.bot_data["freeze_watchdog"] = asyncio.create_task(
+        _freeze_watchdog_loop())
     threading.Thread(target=preload_caches, daemon=True).start()
     _start_admin_text_refresh()
+
+
+async def _freeze_watchdog_loop():
+    """Event-loop lag পাহারা (2026-12-27): প্রতি ৫ সেকেন্ডে
+    ঘুম থেকে উঠতে কত দেরি হলো মাপো। lag >২ সেকেন্ড মানেই
+    কিছু event loop/GIL আটকে রেখেছিল — তখন pending task-এর
+    নামসহ লগ, যাতে পরের freeze-এ অনুমান নয় প্রমাণ থাকে।"""
+    loop = asyncio.get_running_loop()
+    while True:
+        t0 = loop.time()
+        await asyncio.sleep(5)
+        lag = loop.time() - t0 - 5
+        if lag > 2:
+            names = []
+            for task in asyncio.all_tasks():
+                coro = task.get_coro()
+                names.append(getattr(coro, "__qualname__", "?"))
+            from collections import Counter
+            top = Counter(names).most_common(8)
+            logger.warning(
+                "FREEZE watchdog: event-loop lag %.1fs tasks=%s "
+                "pending_replies=%s pending_ops=%s track_queue=%s",
+                lag, top, _interactive_pending,
+                len(_pending_ops), len(_track_queue))
 
 
 async def _load_log_loop():
