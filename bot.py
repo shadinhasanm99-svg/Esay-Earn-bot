@@ -235,8 +235,42 @@ def _get_delete_semaphore():
 def _get_broadcast_semaphore():
     global _broadcast_semaphore
     if _broadcast_semaphore is None:
-        _broadcast_semaphore = asyncio.Semaphore(3)
+        # আগে ৩ ছিল — ৪৫০০ ইউজারে broadcast/নোটিফিকেশন
+        # দশের পর দশ মিনিট লেগে যেত, অ্যাডমিন নিজেই খবর
+        # পেত না। এখন ১৫টা সমান্তরাল, কিন্তু নিচের rate
+        # limiter মোট গতি ~২৪/সেকেন্ডে বেঁধে রাখে (Telegram
+        # সীমা ~৩০/সেকেন্ড) — বাটনের জবাবের জন্য জায়গা থাকে।
+        _broadcast_semaphore = asyncio.Semaphore(15)
     return _broadcast_semaphore
+
+
+class _RateLimiter:
+    """সেকেন্ডে নির্দিষ্ট সংখ্যার বেশি পাঠাতে দেবে না।
+
+    প্রতিটা পাঠানোর জন্য একটা করে slot বুক হয়; slot-এর
+    সময় না এলে অপেক্ষা। Lock শুধু slot হিসাবের মুহূর্তে,
+    ঘুম lock-এর বাইরে — তাই অন্য কাজ আটকায় না।
+    """
+
+    def __init__(self, per_second):
+        self._interval = 1.0 / per_second
+        self._next_slot = 0.0
+        self._lock = None
+
+    async def acquire(self):
+        if self._lock is None:
+            self._lock = asyncio.Lock()
+        loop = asyncio.get_running_loop()
+        async with self._lock:
+            now = loop.time()
+            slot = max(now, self._next_slot)
+            self._next_slot = slot + self._interval
+            wait = slot - now
+        if wait > 0:
+            await asyncio.sleep(wait)
+
+
+_broadcast_rate_limiter = _RateLimiter(24)
 
 
 async def _yield_to_interactive(max_wait=8.0):
@@ -4354,13 +4388,26 @@ def admin_help_text():
 
 
 async def do_broadcast(bot, text):
-    """সব ইউজারকে মেসেজ পাঠাও — একসাথে ১০ জন করে (parallel)।
+    """সব ইউজারকে মেসেজ পাঠাও — দ্রুত, কিন্তু বাটনের জবাব আগে।
 
-    আগে একজন একজন করে পাঠানো হতো, ৪০০-৫০০ ইউজারে অনেক মিনিট
-    লেগে বট আটকে থাকত। এখন ব্যাচে যায়, flood limit এলে অপেক্ষা
-    করে আবার চেষ্টা করে। Returns (sent, failed)।
+    ১৫টা সমান্তরাল পাঠানো + ~২৪/সেকেন্ড rate limit: ৪৫০০
+    ইউজারে ~৩-৪ মিনিটে শেষ (আগে semaphore ৩ আর প্রতি
+    ইউজারে interactive-অপেক্ষায় দশের পর দশ মিনিট লাগত)।
+    Telegram সীমা ~৩০/সেকেন্ড, তাই ২৪-এ বেঁধে বাটনের
+    জবাবের জন্য জায়গা রাখা হয়। অ্যাডমিনরা তালিকার আগে —
+    খবরটা অ্যাডমিন নিজে সবার আগে দেখতে পায়। Flood limit
+    এলে retry_after মেনে আবার চেষ্টা। Returns (sent, failed)।
     """
     user_ids = await asyncio.to_thread(get_all_user_ids)
+    # অ্যাডমিন আগে, বাকিরা আগের ক্রমেই।
+    try:
+        user_set = set(user_ids)
+        admins = [a for a in all_admin_ids() if a in user_set]
+    except Exception:
+        admins = []
+    if admins:
+        admin_set = set(admins)
+        user_ids = admins + [u for u in user_ids if u not in admin_set]
     sent = 0
     failed = 0
     blocked_ids = []
@@ -4368,38 +4415,54 @@ async def do_broadcast(bot, text):
     sem = _get_broadcast_semaphore()
     batch_id = int(time.time() * 1000)
     sent_refs = []
+    started = time.time()
+    logger.info("broadcast start: %s user(s)", len(user_ids))
 
     async def _send(uid):
         nonlocal sent, failed, other_failed
-        await _yield_to_interactive()
-        async with sem:
-            for attempt in range(3):
-                try:
+        for attempt in range(3):
+            await _broadcast_rate_limiter.acquire()
+            try:
+                async with sem:
                     msg = await bot.send_message(chat_id=uid, text=text)
-                    sent_refs.append((batch_id, uid, msg.message_id))
-                    sent += 1
-                    return
-                except Exception as exc:
-                    if _is_blocked_error(exc):
-                        # ব্লক করা ইউজার: চিহ্ন দিয়ে রাখো, পরের
-                        # broadcast-এ আর চেষ্টাই হবে না। প্রতি
-                        # ইউজারের লগ নয় — শেষে এক লাইনে হিসাব।
-                        blocked_ids.append(uid)
-                        failed += 1
-                        return
-                    wait = getattr(exc, "retry_after", None)
-                    if wait and attempt < 2:
-                        await asyncio.sleep(float(wait) + 1)
-                        continue
-                    if _is_network_error(exc) and attempt < 2:
-                        await asyncio.sleep(1 + attempt)
-                        continue
+            except Exception as exc:
+                if _is_blocked_error(exc):
+                    # ব্লক করা ইউজার: চিহ্ন দিয়ে রাখো, পরের
+                    # broadcast-এ আর চেষ্টাই হবে না। প্রতি
+                    # ইউজারের লগ নয় — শেষে এক লাইনে হিসাব।
+                    blocked_ids.append(uid)
                     failed += 1
-                    other_failed += 1
                     return
+                wait = getattr(exc, "retry_after", None)
+                if wait and attempt < 2:
+                    # ঘুম semaphore-এর বাইরে — অন্য পাঠানো চলুক।
+                    await asyncio.sleep(float(wait) + 1)
+                    continue
+                if _is_network_error(exc) and attempt < 2:
+                    await asyncio.sleep(1 + attempt)
+                    continue
+                failed += 1
+                other_failed += 1
+                return
+            sent_refs.append((batch_id, uid, msg.message_id))
+            sent += 1
+            if sent % 500 == 0:
+                logger.info(
+                    "broadcast progress: %s/%s sent (%.0fs)",
+                    sent, len(user_ids), time.time() - started,
+                )
+            return
 
-    for i in range(0, len(user_ids), 50):
-        await asyncio.gather(*(_send(uid) for uid in user_ids[i:i + 50]))
+    for i in range(0, len(user_ids), 100):
+        # প্রতি ইউজারে নয়, chunk-এ একবার ছোট্ট বিরতি:
+        # বাটনের জবাব বাকি থাকলে সেটা আগে যাক।
+        await _yield_to_interactive(max_wait=0.5)
+        await asyncio.gather(
+            *(_send(uid) for uid in user_ids[i:i + 100]))
+    logger.info(
+        "broadcast done: sent %s, failed %s, %.0fs",
+        sent, failed, time.time() - started,
+    )
     if blocked_ids:
         pruned = await asyncio.to_thread(mark_users_blocked, blocked_ids)
         logger.info(
