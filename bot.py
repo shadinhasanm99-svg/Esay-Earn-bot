@@ -874,9 +874,16 @@ def _track_worker():
             conn.close()
 
 
+_last_active = {}
+
 def track_user(user):
     if user is None:
         return
+    _last_active[user.id] = time.time()
+    if len(_last_active) > 20000:
+        cutoff = time.time() - 86400
+        for _uid in [u for u, t in _last_active.items() if t < cutoff]:
+            _last_active.pop(_uid, None)
     # একই ইউজারকে প্রতিটা মেসেজে আবার ডেটাবেসে লেখার দরকার
     # নেই — এই রানে একবার লেখা হলেই যথেষ্ট (নাম বদলালে আবার
     # লিখবে)। লেখাটা পেছনের থ্রেডে হয়, তাই নতুন ইউজার এলেও
@@ -3447,11 +3454,31 @@ def _build_stats_text():
     return (
         f"📊 {BOT_NAME} — Stats\n\n"
         f"👥 মোট ইউজার: {get_user_count()}\n"
+        f"🟢 এখন Use করছে (শেষ ৫ মিনিটে): "
+        f"{sum(1 for t in list(_last_active.values()) if time.time() - t <= 300)} জন\n"
+        f"🕐 শেষ ১ ঘণ্টায় Use করেছে: "
+        f"{sum(1 for t in list(_last_active.values()) if time.time() - t <= 3600)} জন\n"
         f"🎬 মোট ভিডিও: {total_videos}\n"
         f"👁 মোট ভিউ: {total_views}\n"
         f"📥 মোট ভিডিও ডাউনলোড হয়েছে: {_total_downloads}\n"
         f"💾 সংরক্ষণ: {db_storage_label()}\n"
         f"🗑 অটো-ডিলিটের অপেক্ষায়: {get_pending_delete_count()}টা মেসেজ"
+    )
+
+
+def live_users_text():
+    now = time.time()
+    times = list(_last_active.values())
+    def count(seconds):
+        return sum(1 for t in times if now - t <= seconds)
+    return (
+        "🟢 এখন কতজন বট Use করছে\n\n"
+        f"⚡ শেষ ৫ মিনিটে: {count(300)} জন\n"
+        f"🕐 শেষ ৩০ মিনিটে: {count(1800)} জন\n"
+        f"🕑 শেষ ১ ঘণ্টায়: {count(3600)} জন\n"
+        f"📅 শেষ ২৪ ঘণ্টায়: {count(86400)} জন\n\n"
+        "ℹ️ বটে মেসেজ/বাটন চাপ দিলেই এখানে ধরা পড়ে। "
+        "বট restart হলে হিসাব নতুন করে শুরু হয়।"
     )
 
 
@@ -3585,6 +3612,7 @@ def admin_panel_markup():
                 callback_data="admin:batchsize",
             )],
             [InlineKeyboardButton("📊 Stats", callback_data="admin:stats")],
+            [InlineKeyboardButton("🟢 এখন কতজন Use করছে", callback_data="admin:liveusers")],
             [InlineKeyboardButton("👥 Users", callback_data="admin:users")],
             [InlineKeyboardButton("📢 Broadcast", callback_data="admin:broadcast")],
             [InlineKeyboardButton("🗑 শেষ Broadcast ডিলিট", callback_data="admin:delbroadcast")],
@@ -4187,6 +4215,14 @@ async def _admin_callback_work(update, context, data, chat_id):
                     "লিখে পাঠাও (১০ থেকে ১০০, যেমন: 20)।\n"
                     "বাতিল করতে লিখো: বাতিল"
                 ),
+            )
+        elif action == "liveusers":
+            await query.edit_message_text(
+                live_users_text(),
+                reply_markup=InlineKeyboardMarkup([
+                    [InlineKeyboardButton("🔄 আবার দেখো", callback_data="admin:liveusers")],
+                    [InlineKeyboardButton("⬅️ অ্যাডমিন প্যানেল", callback_data="admin:panel")],
+                ]),
             )
         elif action == "stats":
             await query.edit_message_text(await asyncio.to_thread(stats_text))
