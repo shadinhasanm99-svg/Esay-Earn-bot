@@ -284,7 +284,8 @@ def main_menu(user_id):
     markup = _menu_cache.get(admin)
     if markup is None:
         rows = [
-            [KeyboardButton("🎬 ভিডিও দেখুন")],
+            [KeyboardButton("🎬 ভিডিও দেখুন"),
+             KeyboardButton("📢 অফিসিয়াল Channel")],
             [KeyboardButton("📥 ভিডিও ডাউনলোড")],
         ]
         if admin:
@@ -1599,20 +1600,12 @@ def welcome_text():
         return _welcome_cache
     _welcome_cache = (
         f"👋 স্বাগতম! {BOT_NAME}-এ।\n\n"
-        "📥 ভিডিও ডাউনলোড\n\n"
-        "YouTube, TikTok, Facebook বা Instagram ভিডিওর লিংক এখানে পাঠাও —\n"
-        "আমি ভিডিওটা ডাউনলোড করে তোমাকে পাঠিয়ে দেব।\n\n"
-        "যেমন:\n"
-        "• https://www.youtube.com/watch?v=...\n"
-        "• https://www.tiktok.com/@.../video/...\n"
-        "• https://www.facebook.com/.../videos/...\n"
-        "• https://www.instagram.com/reel/...\n\n"
-        "৫০ MB পর্যন্ত ভিডিও সরাসরি পাঠিয়ে দেব।\n"
-        "৫০–১০০ MB হলে ডাউনলোড লিংক দেব (লিংকটা ১ ঘণ্টা থাকে)।\n"
-        "একবারে ১টা ভিডিও ডাউনলোড হয়।\n\n"
-        "🎬 ভিডিও দেখুন\n\n"
-        "নিচের \"🎬 ভিডিও দেখুন\" বাটনে চাপ দিয়ে ▶️ প্লে করুন চাপলেই\n"
-        "বটে থাকা সব ভিডিও একসাথে দেখতে পারবে।"
+        "🎬 ভিডিও দেখতে নিচের \"🎬 ভিডিও দেখুন\" বাটনে চাপ দিয়ে "
+        "▶️ প্লে করুন চাপো।\n"
+        "📢 পাশের channel বাটনে join করে রাখো — বটে সমস্যা হলে "
+        "নতুন লিংক ওখানেই পাবা।\n"
+        "📥 ভিডিও ডাউনলোড করতে YouTube/TikTok/Facebook/Instagram-এর "
+        "লিংক পাঠাও।"
     )
     return _welcome_cache
 
@@ -1996,6 +1989,7 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "📥 ভিডিও ডাউনলোড",
         "🎬 ভিডিও দেখুন",
         "🎬 ভিডিও",  # পুরনো কিবোর্ডের জন্য
+        "📢 অফিসিয়াল Channel",
         "⚙️ অ্যাডমিন প্যানেল",
     )
     if awaiting and is_admin(user_id) and text not in menu_buttons:
@@ -2127,6 +2121,16 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
     if text in ("🎬 ভিডিও দেখুন", "🎬 ভিডিও"):
         _spawn(show_video_play_prompt(update.message.reply_text))
+        return
+    if text == "📢 অফিসিয়াল Channel":
+        _reply_bg(update.message,
+            "📢 আমাদের অফিসিয়াল channel-এ join করে রাখো — বটে কোনো "
+            "সমস্যা হলে নতুন লিংক সবার আগে এখানেই দেওয়া হবে।",
+            reply_markup=InlineKeyboardMarkup([[
+                InlineKeyboardButton(
+                    "📢 Channel-এ Join করো",
+                    url="https://t.me/monikavaiilar")]]),
+        )
         return
     if text == "⚙️ অ্যাডমিন প্যানেল":
         if is_admin(user_id):
