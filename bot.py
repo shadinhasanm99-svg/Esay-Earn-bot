@@ -414,6 +414,16 @@ def mark_users_blocked(user_ids):
     return len(ids)
 _ad_rotation_counter = None  # মেমরিতে ঘূর্ণন গণনা, প্রথমবার ডেটাবেস থেকে
 _settings_cache = None  # সব settings মেমরিতে (2026-12-25 speed fix)
+_settings_load_lock = threading.Lock()
+_settings_loading = False
+# অ্যাডমিন প্যানেল instant cache (2026-12-26): প্যানেলের লেখা+বাটন
+# আগেই বানিয়ে রাখা হয়, চাপ দিলে DB/thread কোনোটার জন্যই
+# অপেক্ষা নেই — শুধু Telegram-এ পাঠানোটাই বাকি থাকে।
+_panel_cache = None  # (text, markup)
+_panel_cache_lock = threading.Lock()
+_panel_refreshing = False
+_admin_screen_cache = {}  # key -> (text, markup): videos:0/adlinks/admins
+_cached_user_count = None  # stats refresh থেকে, notify confirm-এর জন্য
 _pending_view_ids = []  # ভিউ জমিয়ে একবারে লেখা হয়
 
 # এই এররগুলো SQL-এর নিজের ভুল (যেমন কলাম আগেই আছে) —
@@ -1011,11 +1021,20 @@ def preload_caches():
                 )
                 if blocked:
                     _blocked_users.add(uid)
+            global _cached_user_count
+            _cached_user_count = len(rows)
             logger.info("preload: %s users, caches warm", len(rows))
         finally:
             conn.close()
     except Exception as exc:
         logger.warning("preload_caches failed: %s", exc)
+    for _fn_name in ("_rebuild_panel_cache", "_rebuild_admin_screens"):
+        _fn = globals().get(_fn_name)
+        if _fn is not None:
+            try:
+                _fn()
+            except Exception:
+                pass
 
 
 def get_all_user_ids(include_blocked=False):
@@ -1097,6 +1116,9 @@ def add_video(file_id, title, file_unique_id=""):
                 "UPDATE videos SET title = ? WHERE id = ?", (title, video_id)
             )
             conn.commit()
+        _drop = globals().get("_drop_admin_screen")
+        if _drop:
+            _drop("videos:")
         if _videos_cache is not None:
             _videos_cache.insert(0, (
                 video_id, file_id, title, 0,
@@ -1202,6 +1224,9 @@ def update_video_title(video_id, title):
             "UPDATE videos SET title = ? WHERE id = ?", (title, video_id)
         )
         conn.commit()
+        _drop = globals().get("_drop_admin_screen")
+        if _drop:
+            _drop("videos:")
         if _videos_cache is not None:
             for i, row in enumerate(_videos_cache):
                 if row[0] == video_id:
@@ -1216,6 +1241,9 @@ def delete_video(video_id):
     try:
         conn.execute("DELETE FROM videos WHERE id = ?", (video_id,))
         conn.commit()
+        _drop = globals().get("_drop_admin_screen")
+        if _drop:
+            _drop("videos:")
         if _videos_cache is not None:
             _videos_cache[:] = [r for r in _videos_cache if r[0] != video_id]
     finally:
@@ -1290,9 +1318,13 @@ def get_video_stats():
     return len(rows), sum((row[3] or 0) for row in rows)
 
 
-def get_setting(key, default=""):
+def _load_settings_cache():
     global _settings_cache
-    if _settings_cache is None:
+    if _settings_cache is not None:
+        return _settings_cache
+    with _settings_load_lock:
+        if _settings_cache is not None:
+            return _settings_cache
         conn = db_connect()
         try:
             _settings_cache = {
@@ -1306,6 +1338,39 @@ def get_setting(key, default=""):
             _settings_cache = {}
         finally:
             conn.close()
+    return _settings_cache
+
+
+def get_setting(key, default=""):
+    value = _load_settings_cache().get(key)
+    return value if value else default
+
+
+def _ensure_settings_bg():
+    """Settings ক্যাশ ঠান্ডা থাকলে পেছনের থ্রেডে ভরো — event
+    loop কখনো DB-র (একমাত্র Turso স্লটের লাইনের) জন্য থামবে না।"""
+    global _settings_loading
+    if _settings_cache is not None or _settings_loading:
+        return
+    _settings_loading = True
+    def _run():
+        global _settings_loading
+        try:
+            _load_settings_cache()
+            fn = globals().get("_refresh_panel_cache_bg")
+            if fn:
+                fn()
+        finally:
+            _settings_loading = False
+    threading.Thread(target=_run, daemon=True).start()
+
+
+def get_setting_cached_only(key, default=""):
+    """শুধু মেমরি থেকে settings — DB query কখনো নয়।
+    ক্যাশ ঠান্ডা থাকলে default ফেরে আর পেছনে লোড শুরু হয়।"""
+    if _settings_cache is None:
+        _ensure_settings_bg()
+        return default
     value = _settings_cache.get(key)
     return value if value else default
 
@@ -1323,6 +1388,10 @@ def set_setting(key, value):
             _settings_cache[key] = value
     finally:
         conn.close()
+    # প্যানেলের বাটনে settings-এর মান দেখায় — cache নতুন করে বানাও।
+    fn = globals().get("_invalidate_panel_cache")
+    if fn:
+        fn()
 
 
 # ---------------- নতুন ভিডিও নোটিফিকেশন ----------------
@@ -1470,6 +1539,9 @@ def add_ad_link(url):
             ).fetchone()
             link_id = row[0] if row else 0
         total = conn.execute("SELECT COUNT(*) FROM ad_links").fetchone()[0]
+        _drop = globals().get("_drop_admin_screen")
+        if _drop:
+            _drop("adlinks")
         if _ad_links_cache is not None:
             _ad_links_cache.append((link_id, url))
         return link_id, total
@@ -1499,6 +1571,9 @@ def delete_ad_link(link_id):
     try:
         conn.execute("DELETE FROM ad_links WHERE id = ?", (link_id,))
         conn.commit()
+        _drop = globals().get("_drop_admin_screen")
+        if _drop:
+            _drop("adlinks")
         if _ad_links_cache is not None:
             _ad_links_cache[:] = [
                 r for r in _ad_links_cache if r[0] != link_id
@@ -1512,6 +1587,9 @@ def clear_ad_links():
     try:
         conn.execute("DELETE FROM ad_links")
         conn.commit()
+        _drop = globals().get("_drop_admin_screen")
+        if _drop:
+            _drop("adlinks")
         if _ad_links_cache is not None:
             _ad_links_cache[:] = []
     finally:
@@ -1625,6 +1703,11 @@ def extra_admin_ids(force=False):
                     _extra_admins_refreshing = False
             threading.Thread(target=_refresh, daemon=True).start()
         return list(_extra_admins_cache)
+    if _settings_cache is None and not force:
+        # ঠান্ডা ক্যাশে event loop DB-র জন্য থামবে না; মূল
+        # অ্যাডমিন env থেকেই চেনা যায়, অতিরিক্ত তালিকা পেছনে ভরে।
+        _ensure_settings_bg()
+        return list(_extra_admins_cache or [])
     try:
         ids = _parse_admin_ids(get_setting("extra_admin_ids", ""))
     except Exception as exc:
@@ -1669,6 +1752,9 @@ def add_extra_admin(new_id):
         return False, "ℹ️ এই ID আগেই অতিরিক্ত অ্যাডমিন তালিকায় আছে।"
     extras.append(uid)
     set_setting("extra_admin_ids", ",".join(str(x) for x in extras))
+    _drop = globals().get("_drop_admin_screen")
+    if _drop:
+        _drop("admins")
     _extra_admins_cache = extras
     _extra_admins_cache_at = time.time()
     return True, f"✅ নতুন অ্যাডমিন যোগ হয়েছে: {uid}"
@@ -1688,6 +1774,9 @@ def remove_extra_admin(remove_id):
         return False, "ℹ️ এই ID অতিরিক্ত অ্যাডমিন তালিকায় নেই।"
     extras = [x for x in extras if x != uid]
     set_setting("extra_admin_ids", ",".join(str(x) for x in extras))
+    _drop = globals().get("_drop_admin_screen")
+    if _drop:
+        _drop("admins")
     _extra_admins_cache = extras
     _extra_admins_cache_at = time.time()
     return True, f"✅ অ্যাডমিন বাদ দেওয়া হয়েছে: {uid}"
@@ -2077,6 +2166,16 @@ def _admin_text_refresh_loop():
                     _admin_text_cache[key] = (time.time(), value)
             except Exception as exc:
                 logger.warning("admin auto-refresh %s failed: %s", key, exc)
+        # প্যানেল + বাকি admin screen আগেই বানিয়ে রাখো, যাতে
+        # চাপ দিলে কোনো DB/thread-এর জন্য অপেক্ষা না থাকে।
+        for _fn_name in ("_rebuild_panel_cache", "_rebuild_admin_screens"):
+            _fn = globals().get(_fn_name)
+            if _fn is not None:
+                try:
+                    _fn()
+                except Exception as exc:
+                    logger.warning("admin auto-refresh %s failed: %s",
+                                   _fn_name, exc)
         time.sleep(ADMIN_TEXT_REFRESH_SECONDS)
 
 def _start_admin_text_refresh():
@@ -2120,6 +2219,18 @@ def _cached_admin_text(key, builder, ttl=20):
 def _drop_admin_text_cache():
     with _admin_text_lock:
         _admin_text_cache.clear()
+
+def _admin_text_cached_only(key):
+    """Cache-এ থাকলে সাথে সাথে দাও (পুরনো হলেও, পেছনে refresh
+    চলবে); না থাকলে None — ডাকার জায়গা তখন thread-এ বানাবে।"""
+    with _admin_text_lock:
+        hit = _admin_text_cache.get(key)
+    if hit:
+        if time.time() - hit[0] >= 20:
+            # stale: পুরনোটাই দাও, নতুনটা refresh loop ভরবে
+            pass
+        return hit[1]
+    return None
 
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     track_user(update.effective_user)
@@ -2277,7 +2388,9 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
             )
             return
         if awaiting == "broadcast":
-            if not await asyncio.to_thread(get_user_count):
+            if not (_cached_user_count
+                    if _cached_user_count is not None
+                    else await asyncio.to_thread(get_user_count)):
                 _reply_bg(update.message,
                     "❌ এখনো কোনো ইউজার নেই — কেউ বট ব্যবহার করেনি।",
                     reply_markup=main_menu(user_id),
@@ -3669,7 +3782,10 @@ def _stats_counts():
             "SELECT (SELECT COUNT(*) FROM users), "
             "(SELECT COUNT(*) FROM pending_deletes)"
         ).fetchone()
-        return (int(row[0]), int(row[1])) if row else (0, 0)
+        result = (int(row[0]), int(row[1])) if row else (0, 0)
+        global _cached_user_count
+        _cached_user_count = result[0]
+        return result
     except Exception:
         return get_user_count(), get_pending_delete_count()
     finally:
@@ -3837,8 +3953,31 @@ def admins_text_markup():
     return admins_list_text(), InlineKeyboardMarkup(buttons)
 
 
-def admin_panel_markup():
-    notify_state = "চালু ✅" if new_video_notify_enabled() else "বন্ধ ❌"
+ADMIN_PANEL_TEXT = (
+    "⚙️ অ্যাডমিন প্যানেল\n\n"
+    "🎬 ভিডিও দিতে বটে ভিডিও পাঠাও, ক্যাপশনে নাম লিখো।\n"
+    "সবকিছু এখান থেকেই বদলানো যাবে — কোড আবার আপলোড লাগবে না।\n"
+    "🔔 নতুন ভিডিও দিলে সব ইউজারকে নোটিফিকেশন যায় — "
+    "নিচের বাটনে চাপ দিয়ে চালু/বন্ধ করা যাবে।"
+)
+
+
+def _panel_setting_int(key, default, low, high):
+    try:
+        return max(low, min(high, int(get_setting_cached_only(
+            key, str(default)))))
+    except (TypeError, ValueError):
+        return default
+
+
+def _build_admin_panel_markup():
+    # শুধু মেমরির settings থেকে — DB query কখনো নয়, তাই
+    # event loop-এ বানালেও একমাত্র Turso স্লটের লাইনে আটকায় না।
+    notify_state = (
+        "চালু ✅"
+        if get_setting_cached_only("new_video_notify", "1") != "0"
+        else "বন্ধ ❌"
+    )
     return InlineKeyboardMarkup(
         [
             [InlineKeyboardButton("🔗 অ্যাড লিংক ম্যানেজ", callback_data="admin:adlinks")],
@@ -3849,15 +3988,15 @@ def admin_panel_markup():
             )],
             [InlineKeyboardButton("🎬 ভিডিও ম্যানেজ", callback_data="admin:videos:0")],
             [InlineKeyboardButton(
-                f"🗑 অটো-ডিলিট সময়: {get_auto_remove_seconds() // 60} মিনিট",
+                f"🗑 অটো-ডিলিট সময়: {_panel_setting_int('auto_remove_seconds', VIDEO_AUTO_REMOVE_SECONDS, 30, 3600) // 60} মিনিট",
                 callback_data="admin:autodelete",
             )],
             [InlineKeyboardButton(
-                f"⏳ অ্যাডের পর ভিডিও: {get_ad_delay_seconds()} সেকেন্ড",
+                f"⏳ অ্যাডের পর ভিডিও: {_panel_setting_int('ad_delay_seconds', VIDEO_AD_DELAY_SECONDS, 0, 60)} সেকেন্ড",
                 callback_data="admin:addelay",
             )],
             [InlineKeyboardButton(
-                f"🎬 একবারে ভিডিও: {get_video_batch_size()}টা (New/Old)",
+                f"🎬 একবারে ভিডিও: {_panel_setting_int('video_batch_size', VIDEO_BATCH_SIZE, 10, 100)}টা (New/Old)",
                 callback_data="admin:batchsize",
             )],
             [InlineKeyboardButton("📊 Stats", callback_data="admin:stats")],
@@ -3876,15 +4015,90 @@ def admin_panel_markup():
     )
 
 
-async def show_admin_panel(send_func):
-    await send_func(
-        "⚙️ অ্যাডমিন প্যানেল\n\n"
-        "🎬 ভিডিও দিতে বটে ভিডিও পাঠাও, ক্যাপশনে নাম লিখো।\n"
-        "সবকিছু এখান থেকেই বদলানো যাবে — কোড আবার আপলোড লাগবে না।\n"
-        "🔔 নতুন ভিডিও দিলে সব ইউজারকে নোটিফিকেশন যায় — "
-        "নিচের বাটনে চাপ দিয়ে চালু/বন্ধ করা যাবে।",
-        reply_markup=admin_panel_markup(),
+def _rebuild_panel_cache():
+    global _panel_cache
+    markup = _build_admin_panel_markup()
+    with _panel_cache_lock:
+        _panel_cache = (ADMIN_PANEL_TEXT, markup)
+    return _panel_cache
+
+
+def _refresh_panel_cache_bg():
+    global _panel_refreshing
+    with _panel_cache_lock:
+        if _panel_refreshing:
+            return
+        _panel_refreshing = True
+    def _run():
+        global _panel_refreshing
+        try:
+            _load_settings_cache()
+            _rebuild_panel_cache()
+        except Exception as exc:
+            logger.warning("panel cache refresh failed: %s", exc)
+        finally:
+            with _panel_cache_lock:
+                _panel_refreshing = False
+    threading.Thread(target=_run, daemon=True).start()
+
+
+def _invalidate_panel_cache():
+    global _panel_cache
+    with _panel_cache_lock:
+        _panel_cache = None
+    _refresh_panel_cache_bg()
+
+
+def admin_panel_cached():
+    """(text, markup) সাথে সাথে — cache থাকলে সেটাই, না থাকলে
+    মেমরির settings দিয়ে এখনই বানানো (DB ছাড়া), আর পেছনে
+    আসল settings লোড হয়ে cache নতুন হয়।"""
+    with _panel_cache_lock:
+        hit = _panel_cache
+    if hit is not None:
+        return hit
+    _refresh_panel_cache_bg()
+    return _rebuild_panel_cache()
+
+
+def admin_panel_markup():
+    return admin_panel_cached()[1]
+
+
+def _drop_admin_screen(prefix):
+    for key in [k for k in list(_admin_screen_cache)
+                if k.startswith(prefix)]:
+        _admin_screen_cache.pop(key, None)
+
+
+def _rebuild_admin_screens():
+    """Videos/adlinks/admins screen আগেই বানিয়ে রাখো (সবই
+    মেমরি cache থেকে, একটাই থ্রেডে পরপর — parallel DB নয়)।"""
+    builders = (
+        ("videos:0", lambda: admin_videos_text_markup(0)),
+        ("adlinks", ad_links_text_markup),
+        ("admins", admins_text_markup),
     )
+    for key, builder in builders:
+        try:
+            _admin_screen_cache[key] = builder()
+        except Exception as exc:
+            logger.warning("admin screen %s failed: %s", key, exc)
+
+
+async def _admin_screen(key, builder, *args):
+    """Cache থাকলে সাথে সাথে, না থাকলে thread-এ বানিয়ে cache-এ রাখো।"""
+    hit = _admin_screen_cache.get(key)
+    if hit is not None:
+        return hit
+    result = await asyncio.to_thread(builder, *args)
+    _admin_screen_cache[key] = result
+    return result
+
+
+async def show_admin_panel(send_func):
+    text, markup = admin_panel_cached()
+    await send_func(text, reply_markup=markup)
 
 
 def admin_help_text():
@@ -4368,6 +4582,7 @@ async def _admin_callback_work(update, context, data, chat_id):
             return
         await asyncio.to_thread(delete_video, video_id)
         _drop_admin_text_cache()
+        _drop_admin_screen("videos:")
         pass  # answer আগেই গেছে, edit-এই খবর থাকে
         text, markup = await asyncio.to_thread(admin_videos_text_markup, 0)
         await _edit_quiet(query, 
@@ -4410,6 +4625,7 @@ async def _admin_callback_work(update, context, data, chat_id):
             )
             return
         await asyncio.to_thread(delete_ad_link, link_id)
+        _drop_admin_screen("adlinks")
         pass  # answer আগেই গেছে
         text, markup = await asyncio.to_thread(ad_links_text_markup)
         await _edit_quiet(query, 
@@ -4431,7 +4647,8 @@ async def _admin_callback_work(update, context, data, chat_id):
                     reply_markup=admin_panel_markup(),
                 )
             else:
-                text, markup = await asyncio.to_thread(admins_text_markup)
+                text, markup = await _admin_screen(
+                    "admins", admins_text_markup)
                 await _edit_quiet(query, text, reply_markup=markup)
         elif action == "addadmin":
             if not is_main_admin(query.from_user.id):
@@ -4457,12 +4674,15 @@ async def _admin_callback_work(update, context, data, chat_id):
                 )
             else:
                 _ok, msg = await asyncio.to_thread(remove_extra_admin, action.split(":", 1)[1])
-                text, markup = await asyncio.to_thread(admins_text_markup)
+                _drop_admin_screen("admins")
+                text, markup = await _admin_screen(
+                    "admins", admins_text_markup)
                 await _edit_quiet(query, 
                     msg + "\n\n" + text, reply_markup=markup
                 )
         elif action == "notifytoggle":
-            enabled = not new_video_notify_enabled()
+            enabled = get_setting_cached_only(
+                "new_video_notify", "1") == "0"
             await asyncio.to_thread(set_new_video_notify, enabled)
             state = "চালু ✅" if enabled else "বন্ধ ❌"
             await _edit_quiet(query, 
@@ -4480,7 +4700,7 @@ async def _admin_callback_work(update, context, data, chat_id):
             await context.bot.send_message(
                 chat_id=chat_id,
                 text=(
-                    f"🗑 এখন অটো-ডিলিট সময়: {get_auto_remove_seconds() // 60} মিনিট\n\n"
+                    f"🗑 এখন অটো-ডিলিট সময়: {_panel_setting_int('auto_remove_seconds', VIDEO_AUTO_REMOVE_SECONDS, 30, 3600) // 60} মিনিট\n\n"
                     "কত মিনিট পর চ্যাটের ভিডিও কপি মুছবে, শুধু সংখ্যাটা লিখে পাঠাও (যেমন: 5)।\n"
                     "বাতিল করতে লিখো: বাতিল"
                 ),
@@ -4490,7 +4710,7 @@ async def _admin_callback_work(update, context, data, chat_id):
             await context.bot.send_message(
                 chat_id=chat_id,
                 text=(
-                    f"⏳ এখন অ্যাডের পর ভিডিও আসে: {get_ad_delay_seconds()} সেকেন্ডে\n\n"
+                    f"⏳ এখন অ্যাডের পর ভিডিও আসে: {_panel_setting_int('ad_delay_seconds', VIDEO_AD_DELAY_SECONDS, 0, 60)} সেকেন্ডে\n\n"
                     "কত সেকেন্ড পর ভিডিও আসবে, শুধু সংখ্যাটা লিখে পাঠাও (যেমন: 5)।\n"
                     "বাতিল করতে লিখো: বাতিল"
                 ),
@@ -4500,7 +4720,7 @@ async def _admin_callback_work(update, context, data, chat_id):
             await context.bot.send_message(
                 chat_id=chat_id,
                 text=(
-                    f"🎬 এখন একবারে আসে: {get_video_batch_size()}টা ভিডিও\n\n"
+                    f"🎬 এখন একবারে আসে: {_panel_setting_int('video_batch_size', VIDEO_BATCH_SIZE, 10, 100)}টা ভিডিও\n\n"
                     "New/Old এক চাপে কয়টা ভিডিও আসবে, শুধু সংখ্যাটা "
                     "লিখে পাঠাও (১০ থেকে ১০০, যেমন: 20)।\n"
                     "বাতিল করতে লিখো: বাতিল"
@@ -4515,7 +4735,10 @@ async def _admin_callback_work(update, context, data, chat_id):
                 ]),
             )
         elif action == "stats":
-            await _edit_quiet(query, await asyncio.to_thread(stats_text))
+            text = _admin_text_cached_only("stats")
+            if text is None:
+                text = await asyncio.to_thread(stats_text)
+            await _edit_quiet(query, text)
         elif action.startswith("videos"):
             page = 0
             parts = action.split(":")
@@ -4524,16 +4747,22 @@ async def _admin_callback_work(update, context, data, chat_id):
                     page = max(0, int(parts[1]))
                 except ValueError:
                     page = 0
-            text, markup = await asyncio.to_thread(admin_videos_text_markup, page)
+            text, markup = await _admin_screen(
+                f"videos:{page}", admin_videos_text_markup, page)
             await _edit_quiet(query, text, reply_markup=markup)
         elif action == "users":
-            await _edit_quiet(query, await asyncio.to_thread(users_text), parse_mode="HTML")
+            text = _admin_text_cached_only("users")
+            if text is None:
+                text = await asyncio.to_thread(users_text)
+            await _edit_quiet(query, text, parse_mode="HTML")
         elif action == "adlinks":
-            text, markup = await asyncio.to_thread(ad_links_text_markup)
+            text, markup = await _admin_screen(
+                "adlinks", ad_links_text_markup)
             await _edit_quiet(query, text, reply_markup=markup)
         elif action == "addad":
             context.user_data["awaiting"] = "ad_link"
-            total = len(await asyncio.to_thread(get_ad_links))
+            total = len(_ad_links_cache) if _ad_links_cache is not None \
+                else len(await asyncio.to_thread(get_ad_links))
             await context.bot.send_message(
                 chat_id=chat_id,
                 text=(
@@ -4554,7 +4783,9 @@ async def _admin_callback_work(update, context, data, chat_id):
                 ),
             )
         elif action == "newvideonotify":
-            total = await asyncio.to_thread(get_user_count)
+            total = _cached_user_count
+            if total is None:
+                total = await asyncio.to_thread(get_user_count)
             await _edit_quiet(
                 query,
                 "📢 সবাইকে নতুন ভিডিওর খবর পাঠাবে?\n\n"
@@ -4648,7 +4879,10 @@ async def cmd_stats(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not is_admin(update.message.from_user.id):
         _reply_bg(update.message,"❌ শুধু অ্যাডমিন এই কমান্ড ব্যবহার করতে পারবে।")
         return
-    _reply_bg(update.message, await asyncio.to_thread(stats_text))
+    text = _admin_text_cached_only("stats")
+    if text is None:
+        text = await asyncio.to_thread(stats_text)
+    _reply_bg(update.message, text)
 
 
 async def cmd_broadcast(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -4688,8 +4922,10 @@ async def cmd_users(update: Update, context: ContextTypes.DEFAULT_TYPE):
         _reply_bg(update.message,"❌ শুধু অ্যাডমিন এই কমান্ড ব্যবহার করতে পারবে।")
         return
     # ক্যাশ করা লেখাই — event loop-এ ডেটাবেস query নয়।
-    _reply_bg(update.message, await asyncio.to_thread(users_text),
-              parse_mode="HTML")
+    text = _admin_text_cached_only("users")
+    if text is None:
+        text = await asyncio.to_thread(users_text)
+    _reply_bg(update.message, text, parse_mode="HTML")
 
 
 async def cmd_exportusers(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -4839,7 +5075,8 @@ async def cmd_setad(update: Update, context: ContextTypes.DEFAULT_TYPE):
 async def cmd_videos(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not await _admin_only(update):
         return
-    text, markup = await asyncio.to_thread(admin_videos_text_markup, 0)
+    text, markup = await _admin_screen(
+        "videos:0", admin_videos_text_markup, 0)
     _reply_bg(update.message,text, reply_markup=markup)
 
 
