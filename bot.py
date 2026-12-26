@@ -216,6 +216,7 @@ _watch_start_lock = asyncio.Lock()
 _gate_inflight = set()          # (chat_id, batch_index) gate পাঠানো চলছে
 _page_edit_inflight = set()     # (chat_id, page)
 _interactive_active = 0         # gate/album পাঠানো চলছে এমন সংখ্যা
+_interactive_pending = 0        # বাটন/কমান্ডের জবাব পাঠানো বাকি (সবার আগে যাবে)
 _delete_semaphore = None        # সব ডিলিট মিলিয়ে একটাই সীমা
 _broadcast_semaphore = None     # broadcast+নোটিফিকেশন মিলিয়ে একটাই
 _user_send_semaphores = {}      # chat_id -> একবারে এক ব্যাচ পাঠানো
@@ -227,20 +228,33 @@ _views_flushing = False
 def _get_delete_semaphore():
     global _delete_semaphore
     if _delete_semaphore is None:
-        _delete_semaphore = asyncio.Semaphore(6)
+        _delete_semaphore = asyncio.Semaphore(3)
     return _delete_semaphore
 
 
 def _get_broadcast_semaphore():
     global _broadcast_semaphore
     if _broadcast_semaphore is None:
-        _broadcast_semaphore = asyncio.Semaphore(4)
+        _broadcast_semaphore = asyncio.Semaphore(3)
     return _broadcast_semaphore
 
 
-async def _yield_to_interactive(max_wait=2.0):
+async def _yield_to_interactive(max_wait=8.0):
+    # ডিলিট/broadcast-এর মতো পেছনের কাজ: বাটনের জবাব বাকি
+    # থাকলে সরে দাঁড়াও, যাতে panel/range/play চাপ ~১ সেকেন্ডে
+    # জবাব পায়। সর্বোচ্চ max_wait পর নিজেই এগোয় (অনাহার নয়),
+    # আর semaphore ছোট বলে তখনও জবাবের লাইন আটকায় না।
     waited = 0.0
-    while _interactive_active > 0 and waited < max_wait:
+    while _interactive_pending > 0 and waited < max_wait:
+        await asyncio.sleep(0.05)
+        waited += 0.05
+
+
+async def _yield_before_album(max_wait=1.5):
+    # অ্যালবাম পাঠানোর ঠিক আগে: কারো বাটনের জবাব বাকি থাকলে
+    # অল্পক্ষণ সরে দাঁড়াও — জবাবটা আগে যাক, তারপর অ্যালবাম।
+    waited = 0.0
+    while _interactive_pending > 0 and waited < max_wait:
         await asyncio.sleep(0.05)
         waited += 0.05
 
@@ -263,6 +277,7 @@ _bot_instance = None  # Flask থ্রেড থেকে সেশন চা�
 # একটাই নোটিফিকেশন যাবে, কয়টা নতুন ভিডিও সেটা লিখে।
 NEW_VIDEO_NOTIFY_DELAY_SECONDS = 60
 _pending_new_video_titles = []  # নোটিফিকেশনের অপেক্ষায় থাকা নাম
+_pending_new_video_since = 0.0  # প্রথম অপেক্ষমাণ ভিডিওর সময় (loop time)
 _new_video_notify_deadline = 0.0  # কখন পাঠাবে (loop time)
 _new_video_notify_task = None  # পেছনে চলা asyncio task
 _manual_notify_sending = False  # বাটন থেকে খবর পাঠানো চলছে কি না
@@ -280,7 +295,7 @@ OFFICIAL_CHANNEL_DEFAULT = "https://t.me/monikavaiilar"
 
 def official_channel_link():
     try:
-        link = (get_setting("official_channel_link", "") or "").strip()
+        link = (get_setting_cached_only("official_channel_link", "") or "").strip()
     except Exception:
         link = ""
     return link or OFFICIAL_CHANNEL_DEFAULT
@@ -412,6 +427,41 @@ def mark_users_blocked(user_ids):
     finally:
         conn.close()
     return len(ids)
+_blocked_mark_queue = set()
+_blocked_mark_lock = threading.Lock()
+_blocked_mark_worker_started = False
+
+
+def queue_mark_blocked(user_ids):
+    """ব্লক চিহ্ন পেছনে জমিয়ে একবারে লেখো — প্রতি blocked
+    জবাবে আলাদা thread/DB লেখা নয়। মেমরির set সাথে সাথে
+    আপডেট হয়, তাই broadcast তখনই বাদ দেবে।"""
+    global _blocked_mark_worker_started
+    ids = [int(u) for u in user_ids if u and int(u) > 0]
+    if not ids:
+        return
+    _blocked_users.update(ids)
+    with _blocked_mark_lock:
+        _blocked_mark_queue.update(ids)
+        if _blocked_mark_worker_started:
+            return
+        _blocked_mark_worker_started = True
+
+    def _worker():
+        while True:
+            time.sleep(5)
+            with _blocked_mark_lock:
+                batch = list(_blocked_mark_queue)
+                _blocked_mark_queue.clear()
+            if batch:
+                try:
+                    mark_users_blocked(batch)
+                except Exception:
+                    pass
+
+    threading.Thread(target=_worker, daemon=True).start()
+
+
 _ad_rotation_counter = None  # মেমরিতে ঘূর্ণন গণনা, প্রথমবার ডেটাবেস থেকে
 _settings_cache = None  # সব settings মেমরিতে (2026-12-25 speed fix)
 _settings_load_lock = threading.Lock()
@@ -425,6 +475,23 @@ _panel_refreshing = False
 _admin_screen_cache = {}  # key -> (text, markup): videos:0/adlinks/admins
 _cached_user_count = None  # stats refresh থেকে, notify confirm-এর জন্য
 _pending_view_ids = []  # ভিউ জমিয়ে একবারে লেখা হয়
+_video_pos = {}       # video_id -> _videos_cache-এ অবস্থান (O(1) খোঁজা)
+_video_unique = {}    # file_unique_id -> (id, title)
+_total_views_cache = None  # মোট ভিউ, প্রতি চাপে ৪০০০ সারি যোগ নয়
+
+
+def _rebuild_video_index():
+    global _total_views_cache
+    _video_pos.clear()
+    _video_unique.clear()
+    total_views = 0
+    if _videos_cache:
+        for i, row in enumerate(_videos_cache):
+            _video_pos[row[0]] = i
+            if len(row) > 5 and row[5]:
+                _video_unique[row[5]] = (row[0], row[2])
+            total_views += row[3] or 0
+    _total_views_cache = total_views
 
 # এই এররগুলো SQL-এর নিজের ভুল (যেমন কলাম আগেই আছে) —
 # কানেকশন ভাঙেনি, তাই আবার কানেক্ট/ফলব্যাক করা যাবে না।
@@ -477,6 +544,7 @@ def _invalidate_videos_cache():
                 ]
             finally:
                 conn.close()
+            _rebuild_video_index()
         _refresh_cache_bg("videos", _load)
 
 
@@ -928,7 +996,7 @@ def _track_worker():
     """পেছনের থ্রেডে ইউজার লেখো — কমান্ডের জবাব আটকায় না।
     একসাথে জমা হলে একবারে লেখে (একটাই commit)।"""
     while True:
-        time.sleep(0.5)
+        time.sleep(2.0)
         with _track_queue_lock:
             batch = _track_queue[:]
             del _track_queue[:]
@@ -1103,7 +1171,6 @@ def add_video(file_id, title, file_unique_id=""):
                 file_unique_id or "",
             ),
         )
-        conn.commit()
         video_id = getattr(cur, "lastrowid", None)
         if not video_id:
             row = conn.execute(
@@ -1115,7 +1182,7 @@ def add_video(file_id, title, file_unique_id=""):
             conn.execute(
                 "UPDATE videos SET title = ? WHERE id = ?", (title, video_id)
             )
-            conn.commit()
+        conn.commit()
         _drop = globals().get("_drop_admin_screen")
         if _drop:
             _drop("videos:")
@@ -1125,6 +1192,7 @@ def add_video(file_id, title, file_unique_id=""):
                 datetime.now().isoformat(timespec="seconds"),
                 file_unique_id or "",
             ))
+            _rebuild_video_index()
         return video_id, title
     finally:
         conn.close()
@@ -1134,10 +1202,8 @@ def find_video_by_unique_id(file_unique_id):
     """একই ভিডিও আগেই জমা আছে কি না দেখো। থাকলে (id, title)।"""
     if not file_unique_id:
         return None
-    for row in _videos_rows_cached():
-        if row[5] == file_unique_id:
-            return (row[0], row[2])
-    return None
+    _videos_rows_cached()
+    return _video_unique.get(file_unique_id)
 
 
 _CAPTION_JUNK_RE = re.compile(
@@ -1177,10 +1243,12 @@ def caption_title(caption):
 
 
 def get_video(video_id):
-    for row in _videos_rows_cached():
-        if row[0] == video_id:
-            return (row[0], row[1], row[2], row[3])
-    return None
+    rows = _videos_rows_cached()
+    pos = _video_pos.get(video_id)
+    if pos is None or pos >= len(rows):
+        return None
+    row = rows[pos]
+    return (row[0], row[1], row[2], row[3])
 
 
 def get_videos_page(page):
@@ -1210,6 +1278,7 @@ def _videos_rows_cached():
             ]
         finally:
             conn.close()
+        _rebuild_video_index()
     return _videos_cache
 
 
@@ -1228,10 +1297,12 @@ def update_video_title(video_id, title):
         if _drop:
             _drop("videos:")
         if _videos_cache is not None:
-            for i, row in enumerate(_videos_cache):
-                if row[0] == video_id:
-                    _videos_cache[i] = (row[0], row[1], title, row[3], row[4], row[5])
-                    break
+            pos = _video_pos.get(video_id)
+            if pos is not None and pos < len(_videos_cache):
+                row = _videos_cache[pos]
+                _videos_cache[pos] = (row[0], row[1], title, row[3], row[4], row[5])
+                if row[5]:
+                    _video_unique[row[5]] = (video_id, title)
     finally:
         conn.close()
 
@@ -1246,22 +1317,28 @@ def delete_video(video_id):
             _drop("videos:")
         if _videos_cache is not None:
             _videos_cache[:] = [r for r in _videos_cache if r[0] != video_id]
+            _rebuild_video_index()
     finally:
         conn.close()
 
 
 def _bump_cached_views(video_ids):
+    global _total_views_cache
     if _videos_cache is None:
         return
+    if _total_views_cache is not None:
+        _total_views_cache += len(video_ids)
     counts = {}
     for v in video_ids:
         counts[v] = counts.get(v, 0) + 1
-    for index, row in enumerate(_videos_cache):
-        if row[0] in counts:
-            _videos_cache[index] = (
-                row[0], row[1], row[2],
-                (row[3] or 0) + counts[row[0]], row[4], row[5]
-            )
+    for vid, n in counts.items():
+        pos = _video_pos.get(vid)
+        if pos is None or pos >= len(_videos_cache):
+            continue
+        row = _videos_cache[pos]
+        _videos_cache[pos] = (
+            row[0], row[1], row[2], (row[3] or 0) + n, row[4], row[5]
+        )
 
 
 def increment_views(video_id):
@@ -1276,7 +1353,7 @@ def increment_views_many(video_ids):
         return
     _bump_cached_views(ids)
     _pending_view_ids.extend(ids)
-    if len(_pending_view_ids) >= 200:
+    if len(_pending_view_ids) >= 500:
         # একটাই flush থ্রেড — জমা বাড়লেই নতুন থ্রেড নয়।
         global _views_flushing
         with _views_flush_lock:
@@ -1286,13 +1363,23 @@ def increment_views_many(video_ids):
         threading.Thread(target=flush_pending_views, daemon=True).start()
 
 
+_views_last_flush = 0.0
+
+
 def flush_pending_views():
-    # জমা ভিউ একবারে ডেটাবেসে লেখো (sweeper প্রতি রাউন্ডে ডাকে)।
-    global _views_flushing
+    # জমা ভিউ একবারে ডেটাবেসে লেখো। অল্প জমা থাকলে ঘন ঘন
+    # DB লেখা নয় — ৫০০+ জমলে বা ২ মিনিট পেরোলে তবেই।
+    global _views_flushing, _views_last_flush
+    if _pending_view_ids and len(_pending_view_ids) < 500 \
+            and time.time() - _views_last_flush < 120:
+        with _views_flush_lock:
+            _views_flushing = False
+        return
     if not _pending_view_ids:
         with _views_flush_lock:
             _views_flushing = False
         return
+    _views_last_flush = time.time()
     ids = list(_pending_view_ids)
     del _pending_view_ids[:len(ids)]
     counts = {}
@@ -1315,7 +1402,9 @@ def flush_pending_views():
 
 def get_video_stats():
     rows = _videos_rows_cached()
-    return len(rows), sum((row[3] or 0) for row in rows)
+    if _total_views_cache is None:
+        _rebuild_video_index()
+    return len(rows), _total_views_cache or 0
 
 
 def _load_settings_cache():
@@ -1398,7 +1487,7 @@ def set_setting(key, value):
 
 def new_video_notify_enabled():
     """নতুন ভিডিওর নোটিফিকেশন চালু আছে কি না (ডিফল্ট: চালু)।"""
-    return get_setting("new_video_notify", "1") != "0"
+    return get_setting_cached_only("new_video_notify", "1") != "0"
 
 
 def set_new_video_notify(enabled):
@@ -1410,7 +1499,7 @@ def set_new_video_notify(enabled):
 # অ্যাডের পর ভিডিও আসতে ৫ সেকেন্ড।
 def get_auto_remove_seconds():
     try:
-        return max(30, min(3600, int(get_setting(
+        return max(30, min(3600, int(get_setting_cached_only(
             "auto_remove_seconds", str(VIDEO_AUTO_REMOVE_SECONDS)))))
     except (TypeError, ValueError):
         return VIDEO_AUTO_REMOVE_SECONDS
@@ -1418,7 +1507,7 @@ def get_auto_remove_seconds():
 
 def get_ad_delay_seconds():
     try:
-        return max(0, min(60, int(get_setting(
+        return max(0, min(60, int(get_setting_cached_only(
             "ad_delay_seconds", str(VIDEO_AD_DELAY_SECONDS)))))
     except (TypeError, ValueError):
         return VIDEO_AD_DELAY_SECONDS
@@ -1428,7 +1517,7 @@ def get_video_batch_size():
     """একবারে (New/Old এক চাপে) কয়টা ভিডিও আসবে — প্যানেল থেকে
     বদলানো যায় (১০–১০০), ডিফল্ট ২০।"""
     try:
-        return max(10, min(100, int(get_setting(
+        return max(10, min(100, int(get_setting_cached_only(
             "video_batch_size", str(VIDEO_BATCH_SIZE)))))
     except (TypeError, ValueError):
         return VIDEO_BATCH_SIZE
@@ -1477,7 +1566,8 @@ async def _new_video_notify_worker(bot):
     ভিডিও এলে সেটা পরের রাউন্ডে যাবে — পাঠানো আটকায় না,
     অন্য কমান্ডও আটকায় না (background task)।
     """
-    global _new_video_notify_task
+    global _new_video_notify_task, _pending_new_video_since
+    attempts = 0
     try:
         while _pending_new_video_titles:
             wait = _new_video_notify_deadline - asyncio.get_running_loop().time()
@@ -1486,10 +1576,28 @@ async def _new_video_notify_worker(bot):
                 continue
             titles = list(_pending_new_video_titles)
             _pending_new_video_titles.clear()
+            _pending_new_video_since = 0.0
             if not new_video_notify_enabled():
                 continue  # এর মধ্যে বন্ধ করে দিলে পাঠাবে না
             text = new_video_notification_text(titles)
-            sent, failed = await do_broadcast(bot, text)
+            try:
+                sent, failed = await do_broadcast(bot, text)
+            except Exception as exc:
+                attempts += 1
+                logger.warning(
+                    "new video notification failed (attempt %s): %s",
+                    attempts, exc)
+                if attempts < 3:
+                    # খবর হারাবে না — আবার লাইনে রেখে ৬০ সেকেন্ড
+                    # পর আবার চেষ্টা (সর্বোচ্চ ৩ বার)।
+                    _pending_new_video_titles[:0] = titles
+                    _pending_new_video_since = (
+                        asyncio.get_running_loop().time())
+                    _new_video_notify_deadline = (
+                        asyncio.get_running_loop().time() + 60)
+                    continue
+                break
+            attempts = 0
             logger.info(
                 "New video notification: %s video(s), sent %s, failed %s",
                 len(titles), sent, failed,
@@ -1511,11 +1619,20 @@ def schedule_new_video_notification(bot, title):
     Returns True যদি সাজানো হয়।
     """
     global _new_video_notify_deadline, _new_video_notify_task
+    global _pending_new_video_since
     if not new_video_notify_enabled():
         return False
     _pending_new_video_titles.append(title or "")
     loop = asyncio.get_running_loop()
-    _new_video_notify_deadline = loop.time() + NEW_VIDEO_NOTIFY_DELAY_SECONDS
+    if not _pending_new_video_since:
+        _pending_new_video_since = loop.time()
+    # শেষ আপলোডের ৬০ সেকেন্ড পর, কিন্তু টানা আপলোড চললেও
+    # প্রথমটার ৩ মিনিটের বেশি দেরি নয় — খবর যাবেই, কয়টা
+    # ভিডিও সেটা লিখে। বাকিগুলো পরের রাউন্ডে যাবে।
+    _new_video_notify_deadline = min(
+        loop.time() + NEW_VIDEO_NOTIFY_DELAY_SECONDS,
+        _pending_new_video_since + 180,
+    )
     if _new_video_notify_task is None or _new_video_notify_task.done():
         _new_video_notify_task = loop.create_task(
             _new_video_notify_worker(bot)
@@ -1603,24 +1720,24 @@ def next_ad_link():
     যাতে সব লিংক সমানভাবে দেখানো হয়। তালিকা খালি থাকলে ""।
     """
     global _ad_rotation_counter
-    links = get_ad_links()
+    links = _ad_links_cache if _ad_links_cache is not None else get_ad_links()
     if not links:
         # তালিকা খালি/ক্যাশ সমস্যা হলেও প্রতিবার অ্যাড আসতেই হবে —
         # শাদিনের বীজ লিংকগুলোই ঘুরিয়ে দেখাও।
-        logger.warning("ad_links empty, using seed links")
+        pass  # seed link cholbe; proti gate-e log noy (CPU banchano)
         links = [(0, url) for url in SEED_AD_LINKS]
     # গণনাটা মেমরিতে থাকে — আগে প্রতিবার প্লে চাপলে ডেটাবেসে
     # পড়া+লেখা দুটোই করতে হতো। সংরক্ষণটা পেছনে থ্রেডে হয়,
     # জবাব আটকায় না।
     if _ad_rotation_counter is None:
         try:
-            _ad_rotation_counter = int(get_setting("ad_rotation", "0") or 0)
+            _ad_rotation_counter = int(get_setting_cached_only("ad_rotation", "0") or 0)
         except ValueError:
             _ad_rotation_counter = 0
     counter = _ad_rotation_counter
     _ad_rotation_counter = counter + 1
     url = links[counter % len(links)][1]
-    if (counter + 1) % 20 == 0:
+    if (counter + 1) % 200 == 0:
         threading.Thread(
             target=set_setting,
             args=("ad_rotation", str(counter + 1)),
@@ -1668,9 +1785,15 @@ def _parse_admin_ids(raw):
     return ids
 
 
+_env_admin_ids_cache = None
+
+
 def env_admin_ids():
-    """Render env ADMIN_ID-র মূল অ্যাডমিনদের তালিকা।"""
-    return _parse_admin_ids(ADMIN_ID)
+    """Render env ADMIN_ID-র মূল অ্যাডমিনদের তালিকা (cache)।"""
+    global _env_admin_ids_cache
+    if _env_admin_ids_cache is None:
+        _env_admin_ids_cache = _parse_admin_ids(ADMIN_ID)
+    return _env_admin_ids_cache
 
 
 def admin_id_int():
@@ -1733,7 +1856,7 @@ def is_admin(user_id):
         return False
     if uid in env_admin_ids():
         return True
-    return uid in extra_admin_ids()
+    return uid in extra_admin_ids()  # ছোট তালিকা, cache থেকে
 
 
 def add_extra_admin(new_id):
@@ -2075,7 +2198,7 @@ def _spawn(coro):
     return task
 
 async def _reply_quiet(message, text, reply_markup=None, parse_mode=None):
-    for attempt in range(2):
+    for attempt in range(3):
         try:
             await message.reply_text(
                 text, reply_markup=reply_markup, parse_mode=parse_mode)
@@ -2084,17 +2207,37 @@ async def _reply_quiet(message, text, reply_markup=None, parse_mode=None):
             if _is_blocked_error(exc):
                 chat_id = getattr(message, "chat_id", 0) or 0
                 if chat_id > 0:
-                    await asyncio.to_thread(mark_users_blocked, [chat_id])
+                    queue_mark_blocked([chat_id])
                 return
+            wait = getattr(exc, "retry_after", None)
+            if wait is not None and attempt < 2:
+                await asyncio.sleep(min(float(wait) + 0.5, 30))
+                continue
             if _is_network_error(exc) and attempt == 0:
                 await asyncio.sleep(1)
                 continue
             logger.warning("reply failed: %s", exc)
             return
 
+def _spawn_interactive(coro):
+    """বাটন/কমান্ডের জবাব: pending হিসেবে গণনা হয়, তাই
+    ডিলিট/broadcast/অ্যালবাম সরে দাঁড়িয়ে এটাকে আগে যেতে দেয়।"""
+    global _interactive_pending
+    _interactive_pending += 1
+
+    async def _run():
+        global _interactive_pending
+        try:
+            await coro
+        finally:
+            _interactive_pending -= 1
+
+    return _spawn(_run())
+
+
 def _reply_bg(message, text, reply_markup=None, parse_mode=None):
-    """জবাব পেছনে পাঠাও — handler সাথে সাথে ফেরে।"""
-    _spawn(_reply_quiet(message, text, reply_markup, parse_mode))
+    """জবাব পেছনে পাঠাও — handler সাথে সাথে ফেরে, priority সহ।"""
+    _spawn_interactive(_reply_quiet(message, text, reply_markup, parse_mode))
 
 async def _confirm_and_delete_upload(bot, message, text, reply_markup=None):
     """আপলোডের confirmation পাঠিয়ে অ্যাডমিনের পাঠানো ভিডিও
@@ -2113,7 +2256,7 @@ async def _confirm_and_delete_upload(bot, message, text, reply_markup=None):
 
 
 async def _send_quiet(bot, chat_id, text, reply_markup=None):
-    for attempt in range(2):
+    for attempt in range(3):
         try:
             await bot.send_message(
                 chat_id=chat_id, text=text, reply_markup=reply_markup)
@@ -2121,9 +2264,12 @@ async def _send_quiet(bot, chat_id, text, reply_markup=None):
         except Exception as exc:
             if _is_blocked_error(exc):
                 if chat_id and int(chat_id) > 0:
-                    await asyncio.to_thread(
-                        mark_users_blocked, [int(chat_id)])
+                    queue_mark_blocked([int(chat_id)])
                 return
+            wait = getattr(exc, "retry_after", None)
+            if wait is not None and attempt < 2:
+                await asyncio.sleep(min(float(wait) + 0.5, 30))
+                continue
             if _is_network_error(exc) and attempt == 0:
                 await asyncio.sleep(1)
                 continue
@@ -2146,7 +2292,7 @@ _admin_text_cache = {}
 _admin_text_refreshing = set()
 _admin_text_lock = threading.Lock()
 _admin_refresh_started = False
-ADMIN_TEXT_REFRESH_SECONDS = 10
+ADMIN_TEXT_REFRESH_SECONDS = 20
 
 def _admin_text_refresh_loop():
     """Stats/Users হিসাব পেছনে automatically আপডেট রাখো।
@@ -2244,12 +2390,12 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if len(_recent_starts) > 5000:
         _recent_starts.clear()
         _recent_starts[uid] = now
-    _spawn(_reply_quiet(update.message, welcome_text(), main_menu(uid)))
+    _spawn_interactive(_reply_quiet(update.message, welcome_text(), main_menu(uid)))
 
 
 async def menu_video(update: Update, context: ContextTypes.DEFAULT_TYPE):
     context.user_data.clear()
-    _spawn(_reply_quiet(
+    _spawn_interactive(_reply_quiet(
         update.message, welcome_text(),
         main_menu(update.effective_user.id)))
 
@@ -2421,7 +2567,7 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await menu_video(update, context)
         return
     if text in ("🎬 ভিডিও দেখুন", "🎬 ভিডিও"):
-        _spawn(show_video_play_prompt(update.message.reply_text))
+        _spawn_interactive(show_video_play_prompt(update.message.reply_text))
         return
     if text == "📢 অফিসিয়াল Channel":
         _reply_bg(update.message,
@@ -2435,7 +2581,7 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
     if text == "⚙️ অ্যাডমিন প্যানেল":
         if is_admin(user_id):
-            _spawn(show_admin_panel(update.message.reply_text))
+            _spawn_interactive(show_admin_panel(update.message.reply_text))
         else:
             _reply_bg(update.message,
                 "❌ শুধু অ্যাডমিন এই অপশন ব্যবহার করতে পারবে।",
@@ -2447,7 +2593,7 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
         # ডাউনলোড পেছনে — ack সাথে সাথে যাবে, handler ফিরবে।
         _spawn(download_and_send_video(update, context, url_match.group(0)))
         return
-    _spawn(_reply_quiet(update.message,
+    _spawn_interactive(_reply_quiet(update.message,
         "📥 ভিডিও ডাউনলোড করতে লিংক পাঠাও — YouTube, TikTok, Facebook "
         "বা Instagram।\n"
         "🎬 আর বটের ভিডিও দেখতে নিচের \"🎬 ভিডিও দেখুন\" বাটনে চাপ দাও।\n\n"
@@ -2465,7 +2611,7 @@ async def handle_unknown(update: Update, context: ContextTypes.DEFAULT_TYPE):
     ):
         return
     track_user(update.effective_user)
-    _spawn(_reply_quiet(
+    _spawn_interactive(_reply_quiet(
         update.message,
         "👋 আমি এই মেসেজটা বুঝতে পারিনি।\n"
         "📥 ভিডিও ডাউনলোড করতে ভিডিওর লিংক পাঠাও, আর 🎬 ভিডিও "
@@ -2768,62 +2914,56 @@ _pending_ops_worker_started = False
 
 
 def _pending_ops_worker():
+    # ১ সেকেন্ড জমিয়ে final-state অনুযায়ী একটাই লেখা: একই
+    # মেসেজের record/forget বারবার এলে শেষটাই থাকে। একটাই
+    # Turso কানেকশন, একটাই commit — user reply আটকায় না।
     while True:
-        time.sleep(0.25)
+        time.sleep(1.0)
         with _pending_ops_lock:
             ops = _pending_ops[:]
             del _pending_ops[:]
         if not ops:
             continue
-        i = 0
-        while i < len(ops):
-            kind = ops[i][0]
-            j = i
-            while j < len(ops) and ops[j][0] == kind:
-                j += 1
-            group = ops[i:j]
-            i = j
+        final = {}  # (chat_id, message_id) -> delete_at or None(forget)
+        for op in ops:
+            if op[0] == "record":
+                for chat_id, message_id, delete_at in op[1]:
+                    final[(chat_id, message_id)] = delete_at
+            else:
+                _k, chat_id, ids = op
+                for message_id in ids:
+                    final[(chat_id, message_id)] = None
+        records = [(c, m, d) for (c, m), d in final.items() if d is not None]
+        forgets = [(c, m) for (c, m), d in final.items() if d is None]
+        try:
+            conn = db_connect()
             try:
-                if kind == "record":
-                    rows = [row for _k, r in group for row in r]
-                    conn = db_connect()
-                    try:
-                        for k in range(0, len(rows), 100):
-                            chunk = rows[k:k + 100]
-                            marks = ",".join("(?, ?, ?)" for _ in chunk)
-                            flat = [v for row in chunk for v in row]
-                            conn.execute(
-                                "INSERT INTO pending_deletes "
-                                "(chat_id, message_id, delete_at) "
-                                f"VALUES {marks} "
-                                "ON CONFLICT(chat_id, message_id) "
-                                "DO UPDATE SET delete_at = excluded.delete_at",
-                                flat,
-                            )
-                        conn.commit()
-                    finally:
-                        conn.close()
-                else:
-                    by_chat = {}
-                    for _k, chat_id, ids in group:
-                        by_chat.setdefault(chat_id, []).extend(ids)
-                    conn = db_connect()
-                    try:
-                        for chat_id, ids in by_chat.items():
-                            ids = list(dict.fromkeys(ids))
-                            for k in range(0, len(ids), 100):
-                                chunk = ids[k:k + 100]
-                                marks = ",".join("?" for _ in chunk)
-                                conn.execute(
-                                    "DELETE FROM pending_deletes "
-                                    f"WHERE chat_id = ? AND message_id IN ({marks})",
-                                    [chat_id] + chunk,
-                                )
-                        conn.commit()
-                    finally:
-                        conn.close()
-            except Exception as exc:
-                logger.warning("pending ops flush failed: %s", exc)
+                for k in range(0, len(records), 100):
+                    chunk = records[k:k + 100]
+                    marks = ",".join("(?, ?, ?)" for _ in chunk)
+                    flat = [v for row in chunk for v in row]
+                    conn.execute(
+                        "INSERT INTO pending_deletes "
+                        "(chat_id, message_id, delete_at) "
+                        f"VALUES {marks} "
+                        "ON CONFLICT(chat_id, message_id) "
+                        "DO UPDATE SET delete_at = excluded.delete_at",
+                        flat,
+                    )
+                for k in range(0, len(forgets), 100):
+                    chunk = forgets[k:k + 100]
+                    marks = ",".join("(?, ?)" for _ in chunk)
+                    flat = [v for row in chunk for v in row]
+                    conn.execute(
+                        "DELETE FROM pending_deletes WHERE "
+                        f"(chat_id, message_id) IN ({marks})",
+                        flat,
+                    )
+                conn.commit()
+            finally:
+                conn.close()
+        except Exception as exc:
+            logger.warning("pending ops flush failed: %s", exc)
 
 
 def _queue_pending_op(op):
@@ -2866,7 +3006,7 @@ def get_due_pending_deletes(now=None):
     try:
         return conn.execute(
             "SELECT chat_id, message_id FROM pending_deletes "
-            "WHERE delete_at <= ? ORDER BY delete_at",
+            "WHERE delete_at <= ? ORDER BY delete_at LIMIT 3000",
             (float(now),),
         ).fetchall()
     except Exception as exc:
@@ -2937,16 +3077,60 @@ async def _delete_one_chat_message(bot, chat_id, message_id):
     return True
 
 
-async def _delete_chat_messages(bot, chat_id, message_ids):
-    """চ্যাটে পাঠানো কপিগুলো মোছো। ডেটাবেসের ভিডিও মোছা হয় না।
-
-    আগে একটা একটা করে মোছা হতো আর প্রতিটার জন্য আলাদা
-    ডেটাবেস লেখা — অনেক ব্যাচ একসাথে মেয়াদ শেষ হলে ওই
-    লাইনেই নতুন কমান্ড আটকে যেত। এখন হিসাব একবারে সরিয়ে
-    মোছাগুলো পাশাপাশি (সর্বোচ্চ ১০টা) হয়।"""
-    ids = [m for m in dict.fromkeys(message_ids) if m]
+async def _bulk_delete(bot, chat_id, message_ids):
+    """এক চ্যাটের অনেক মেসেজ একটাই API call-এ মোছো
+    (deleteMessages, সর্বোচ্চ ১০০টা)। আগে প্রতি মেসেজে আলাদা
+    call ছিল — ২০ ভিডিওর ব্যাচ মানেই ২২টা call, peak-এ
+    হাজার হাজার delete call-এ বাটনের জবাব আটকে যেত।
+    Returns True হলে শেষ; সাময়িক সমস্যায় False (পরে আবার)।"""
+    ids = [int(m) for m in message_ids if m]
     if not ids:
-        return
+        return True
+    delete_many = getattr(bot, "delete_messages", None)
+    for k in range(0, len(ids), 100):
+        chunk = ids[k:k + 100]
+        try:
+            if delete_many is not None and len(chunk) > 1:
+                await delete_many(chat_id=chat_id, message_ids=chunk)
+            else:
+                for mid in chunk:
+                    await bot.delete_message(chat_id=chat_id, message_id=mid)
+        except Exception as exc:
+            if _delete_is_permanent_failure(exc):
+                continue
+            wait = getattr(exc, "retry_after", None)
+            if wait is not None:
+                await asyncio.sleep(min(float(wait) + 0.5, 30))
+                try:
+                    if delete_many is not None and len(chunk) > 1:
+                        await delete_many(chat_id=chat_id, message_ids=chunk)
+                    else:
+                        for mid in chunk:
+                            await bot.delete_message(
+                                chat_id=chat_id, message_id=mid)
+                    continue
+                except Exception:
+                    return False
+            if _is_network_error(exc):
+                return False
+            # একটা মেসেজের জন্য পুরো bulk আটকে গেলে একটা একটা
+            # করে চেষ্টা — যেগুলো মোছা যায় মুছুক।
+            ok = True
+            for mid in chunk:
+                try:
+                    await bot.delete_message(chat_id=chat_id, message_id=mid)
+                except Exception as exc2:
+                    if not _delete_is_permanent_failure(exc2):
+                        ok = False
+            if not ok:
+                return False
+    return True
+
+
+async def _delete_chat_messages(bot, chat_id, message_ids):
+    """চ্যাটে পাঠানো কপিগুলো মোছো (bulk, এক call)। ডেটাবেসের
+    ভিডিও মোছা হয় না। বাটনের জবাব বাকি থাকলে সরে দাঁড়ায়।"""
+    ids = [m for m in dict.fromkeys(message_ids) if m]
     fresh = []
     for message_id in ids:
         claim = (chat_id, message_id)
@@ -2957,75 +3141,82 @@ async def _delete_chat_messages(bot, chat_id, message_ids):
     if not fresh:
         return
     queue_forget_pending_deletes(chat_id, fresh)
-    sem = _get_delete_semaphore()
-
-    async def _one(message_id):
-        await _yield_to_interactive()
-        async with sem:
-            try:
-                await bot.delete_message(
-                    chat_id=chat_id, message_id=message_id
-                )
-            except Exception as exc:
-                if _delete_is_permanent_failure(exc):
-                    return
-                if not _is_network_error(exc):
-                    logger.warning(
-                        "Watch message delete failed chat=%s msg=%s: %s",
-                        chat_id, message_id, exc,
-                    )
-                _delete_claimed.discard((chat_id, message_id))
-                _delete_db_claimed.discard((chat_id, message_id))
-                queue_pending_deletes(
-                    chat_id, [message_id], time.time() + 60
-                )
-
-    await asyncio.gather(*(_one(m) for m in fresh))
+    await _yield_to_interactive()
+    async with _get_delete_semaphore():
+        ok = await _bulk_delete(bot, chat_id, fresh)
+    for message_id in fresh:
+        _delete_claimed.discard((chat_id, message_id))
+        _delete_db_claimed.discard((chat_id, message_id))
+        _buttons_with_expiry.discard(message_id)
+    if not ok:
+        queue_pending_deletes(chat_id, fresh, time.time() + 60)
 
 
 async def sweep_pending_deletes(bot, now=None):
-    """মেয়াদ পেরোনো সব চ্যাট কপি মুছে দাও। কয়টা মুছলো ফেরত দেয়।"""
+    """মেয়াদ পেরোনো চ্যাট কপি মোছো — চ্যাট অনুযায়ী bulk
+    (এক চ্যাট = এক API call), বাটনের জবাবকে আগে যেতে দিয়ে।"""
     due = await asyncio.to_thread(get_due_pending_deletes, now)
-    if due:
-        logger.info("pending_deletes sweep: %s due", len(due))
-        # সবগুলোর হিসাব একবারে (একটাই DB লেখা) সরিয়ে দাবি
-        # করো — আগে প্রতিটার জন্য আলাদা লেখা হতো, অনেক ইউজারের
-        # কপি একসাথে মেয়াদ শেষ হলে ওই লাইনেই সব আটকে যেত।
-        def _bulk_claim():
-            conn = db_connect()
-            try:
-                for i in range(0, len(due), 100):
-                    chunk = due[i:i + 100]
-                    marks = ",".join("(?, ?)" for _ in chunk)
-                    flat = [v for row in chunk for v in row]
-                    conn.execute(
-                        "DELETE FROM pending_deletes WHERE "
-                        f"(chat_id, message_id) IN ({marks})",
-                        flat,
-                    )
-                conn.commit()
-            finally:
-                conn.close()
+    if not due:
         try:
-            await asyncio.to_thread(_bulk_claim)
-            _delete_db_claimed.update((c, m) for c, m in due)
-        except Exception as exc:
-            logger.warning("bulk pending claim failed: %s", exc)
-    sem = _get_delete_semaphore()
+            await asyncio.to_thread(flush_pending_views)
+        except Exception:
+            pass
+        return 0
+    logger.debug("pending_deletes sweep: %s due", len(due))
 
-    async def _one(chat_id, message_id):
+    def _bulk_claim():
+        conn = db_connect()
+        try:
+            for i in range(0, len(due), 100):
+                chunk = due[i:i + 100]
+                marks = ",".join("(?, ?)" for _ in chunk)
+                flat = [v for row in chunk for v in row]
+                conn.execute(
+                    "DELETE FROM pending_deletes WHERE "
+                    f"(chat_id, message_id) IN ({marks})",
+                    flat,
+                )
+            conn.commit()
+        finally:
+            conn.close()
+
+    try:
+        await asyncio.to_thread(_bulk_claim)
+    except Exception as exc:
+        logger.warning("bulk pending claim failed: %s", exc)
+    by_chat = {}
+    for chat_id, message_id in due:
+        if (chat_id, message_id) in _delete_claimed:
+            continue
+        _delete_claimed.add((chat_id, message_id))
+        by_chat.setdefault(chat_id, []).append(message_id)
+    sem = _get_delete_semaphore()
+    done = 0
+
+    async def _one_chat(chat_id, ids):
+        nonlocal done
         await _yield_to_interactive()
         async with sem:
-            return await _delete_one_chat_message(bot, chat_id, message_id)
+            ok = await _bulk_delete(bot, chat_id, ids)
+        for mid in ids:
+            _delete_claimed.discard((chat_id, mid))
+            _buttons_with_expiry.discard(mid)
+        if ok:
+            done += len(ids)
+        else:
+            queue_pending_deletes(chat_id, ids, time.time() + 60)
 
-    results = await asyncio.gather(
-        *(_one(c, m) for c, m in due), return_exceptions=True
-    )
+    chats = list(by_chat.items())
+    for i in range(0, len(chats), 50):
+        await asyncio.gather(
+            *(_one_chat(c, ids) for c, ids in chats[i:i + 50]),
+            return_exceptions=True,
+        )
     try:
         await asyncio.to_thread(flush_pending_views)
     except Exception:
         pass
-    return sum(1 for r in results if r is True)
+    return done
 
 
 async def _pending_delete_sweeper(bot):
@@ -3041,12 +3232,15 @@ async def _pending_delete_sweeper(bot):
         await asyncio.sleep(PENDING_DELETE_SWEEP_SECONDS)
 
 
-async def _delete_after_delay(bot, chat_id, message_ids, delay):
-    """ডেটাবেসের হিসাবের পাশাপাশি মেমরিতেও একটা টাইমার রাখো —
-    যেকোনো একটা পথ কাজ করলেই কপি মুছবে।"""
+_delayed_delete_buckets = {}  # (chat_id, delete_at সেকেন্ড) -> [ids, task]
+
+
+async def _delete_after_delay(bot, chat_id, key, delay):
     try:
         await asyncio.sleep(max(0, delay))
-        await _delete_chat_messages(bot, chat_id, list(message_ids))
+        bucket = _delayed_delete_buckets.pop(key, None)
+        if bucket:
+            await _delete_chat_messages(bot, chat_id, bucket[0])
     except asyncio.CancelledError:
         raise
     except Exception as exc:
@@ -3054,6 +3248,8 @@ async def _delete_after_delay(bot, chat_id, message_ids, delay):
 
 
 def _schedule_delayed_delete(bot, chat_id, message_ids, delete_at):
+    """একই চ্যাট+মেয়াদের সব কপির জন্য একটাই টাইমার (আগে
+    header/প্রতি অ্যালবাম/বাটনে আলাদা task হতো)।"""
     ids = [int(m) for m in dict.fromkeys(message_ids) if m]
     if not ids:
         return
@@ -3061,8 +3257,17 @@ def _schedule_delayed_delete(bot, chat_id, message_ids, delete_at):
         asyncio.get_running_loop()
     except RuntimeError:
         return
-    asyncio.create_task(
-        _delete_after_delay(bot, chat_id, ids, delete_at - time.time())
+    key = (chat_id, int(delete_at))
+    bucket = _delayed_delete_buckets.get(key)
+    if bucket is not None:
+        for mid in ids:
+            if mid not in bucket[0]:
+                bucket[0].append(mid)
+        return
+    bucket = [list(ids), None]
+    _delayed_delete_buckets[key] = bucket
+    bucket[1] = asyncio.create_task(
+        _delete_after_delay(bot, chat_id, key, delete_at - time.time())
     )
 
 
@@ -3108,6 +3313,7 @@ async def _send_all_watch_videos_inner(bot, chat_id, message_ids=None,
         batch_label += " (সবচেয়ে নতুন)"
     sent = 0
     failed = 0
+    await _yield_before_album()
     try:
         header = await bot.send_message(
             chat_id=chat_id,
@@ -3121,7 +3327,7 @@ async def _send_all_watch_videos_inner(bot, chat_id, message_ids=None,
     except Exception as exc:
         if _is_blocked_error(exc):
             if chat_id > 0:
-                await asyncio.to_thread(mark_users_blocked, [chat_id])
+                queue_mark_blocked([chat_id])
             return message_ids, 0, len(rows)
         if _is_network_error(exc):
             logger.warning("watch header network error: %s", exc)
@@ -3145,8 +3351,9 @@ async def _send_all_watch_videos_inner(bot, chat_id, message_ids=None,
                 ]
                 global _album_send_semaphore
                 if _album_send_semaphore is None:
-                    _album_send_semaphore = asyncio.Semaphore(12)
+                    _album_send_semaphore = asyncio.Semaphore(5)
                 messages = None
+                await _yield_before_album()
                 for _attempt in range(3):
                     try:
                         async with _album_send_semaphore:
@@ -3175,8 +3382,7 @@ async def _send_all_watch_videos_inner(bot, chat_id, message_ids=None,
             except Exception as exc:
                 if _is_blocked_error(exc):
                     if chat_id > 0:
-                        await asyncio.to_thread(
-                            mark_users_blocked, [chat_id])
+                        queue_mark_blocked([chat_id])
                     return message_ids, sent, failed + len(chunk)
                 if "timed out" in str(exc).lower() or "timeout" in type(exc).__name__.lower():
                     # Timeout হলেও অ্যালবামটা Telegram-এ পৌঁছে যেতে
@@ -3226,8 +3432,7 @@ async def _send_all_watch_videos_inner(bot, chat_id, message_ids=None,
             except Exception as exc:
                 if _is_blocked_error(exc):
                     if chat_id > 0:
-                        await asyncio.to_thread(
-                            mark_users_blocked, [chat_id])
+                        queue_mark_blocked([chat_id])
                     return message_ids, sent, failed + 1
                 if not _is_network_error(exc):
                     logger.warning("Watch video send failed: %s", exc)
@@ -3339,7 +3544,7 @@ async def _run_video_watch_session(
     except Exception as exc:
         if _is_blocked_error(exc):
             if chat_id > 0:
-                await asyncio.to_thread(mark_users_blocked, [chat_id])
+                queue_mark_blocked([chat_id])
             return
         if not _is_network_error(exc):
             logger.warning("Video watch session failed: %s", exc)
@@ -3425,10 +3630,16 @@ def _cleanup_play_tokens(now=None):
             _play_tokens.pop(token, None)
 
 
+_play_tokens_last_cleanup = 0.0
+
+
 def create_play_token(chat_id, batch_index, ad_link):
     """একবারের প্লে টোকেন বানাও — গেট বাটনের WebApp URL-এ
     থাকে। অ্যাড লিংকটা গেট বানানোর সময়েই ঘুরিয়ে বাছা হয়।"""
-    _cleanup_play_tokens()
+    global _play_tokens_last_cleanup
+    if time.time() - _play_tokens_last_cleanup > 60:
+        _play_tokens_last_cleanup = time.time()
+        _cleanup_play_tokens()
     token = secrets.token_urlsafe(24)
     with _play_tokens_lock:
         _play_tokens[token] = {
@@ -3491,7 +3702,7 @@ def handle_play_token(token):
                     ),
                     loop,
                 )
-                logger.info(
+                logger.debug(
                     "play token used chat=%s batch=%s",
                     snapshot["chat_id"], snapshot["batch_index"],
                 )
@@ -3547,7 +3758,7 @@ async def _show_video_ad_gate_inner(bot, chat_id, prompt_message_id=None,
                 empty_message_id = message.message_id
             except Exception as exc:
                 if _is_blocked_error(exc) and chat_id > 0:
-                    await asyncio.to_thread(mark_users_blocked, [chat_id])
+                    queue_mark_blocked([chat_id])
                 elif not _is_network_error(exc):
                     logger.warning("ad gate empty send failed: %s", exc)
                 return
@@ -3618,7 +3829,7 @@ async def _show_video_ad_gate_inner(bot, chat_id, prompt_message_id=None,
             if _is_blocked_error(exc):
                 # ইউজার বট ব্লক করেছে — চুপচাপ বাদ, চিহ্ন দিয়ে রাখো।
                 if chat_id > 0:
-                    await asyncio.to_thread(mark_users_blocked, [chat_id])
+                    queue_mark_blocked([chat_id])
                 return
             if _is_network_error(exc) and attempt == 0:
                 await asyncio.sleep(1)
@@ -3731,7 +3942,6 @@ async def handle_video_upload(update: Update, context: ContextTypes.DEFAULT_TYPE
             title = ""
         title = title[:200]
     video_id, title = await asyncio.to_thread(add_video, file_id, title, file_unique_id)
-    _drop_admin_text_cache()
     # সত্যিকারের নতুন ভিডিও — সব ইউজারকে নোটিফিকেশন সাজাও।
     # ডুপ্লিকেট হলে উপরে আগেই return হয়ে যায়, তাই এখানে
     # শুধু নতুন ভিডিওই আসে। পরপর অনেক দিলে একটাই যাবে।
@@ -4098,7 +4308,16 @@ async def _admin_screen(key, builder, *args):
 
 async def show_admin_panel(send_func):
     text, markup = admin_panel_cached()
-    await send_func(text, reply_markup=markup)
+    for attempt in range(3):
+        try:
+            await send_func(text, reply_markup=markup)
+            return
+        except Exception as exc:
+            wait = getattr(exc, "retry_after", None)
+            if wait is not None and attempt < 2:
+                await asyncio.sleep(min(float(wait) + 0.5, 30))
+                continue
+            raise
 
 
 def admin_help_text():
@@ -4172,8 +4391,8 @@ async def do_broadcast(bot, text):
                     other_failed += 1
                     return
 
-    for i in range(0, len(user_ids), 200):
-        await asyncio.gather(*(_send(uid) for uid in user_ids[i:i + 200]))
+    for i in range(0, len(user_ids), 50):
+        await asyncio.gather(*(_send(uid) for uid in user_ids[i:i + 50]))
     if blocked_ids:
         pruned = await asyncio.to_thread(mark_users_blocked, blocked_ids)
         logger.info(
@@ -4227,20 +4446,27 @@ async def delete_last_broadcast(bot):
         return 0, 0
     deleted = 0
     failed = 0
+    by_chat = {}
+    for chat_id, message_id in refs:
+        by_chat.setdefault(chat_id, []).append(message_id)
     sem = _get_delete_semaphore()
 
-    async def _del(chat_id, message_id):
+    async def _del_chat(chat_id, ids):
         nonlocal deleted, failed
         await _yield_to_interactive()
         async with sem:
-            try:
-                await bot.delete_message(chat_id=chat_id, message_id=message_id)
-                deleted += 1
-            except Exception:
-                failed += 1
+            ok = await _bulk_delete(bot, chat_id, ids)
+        if ok:
+            deleted += len(ids)
+        else:
+            failed += len(ids)
 
-    for i in range(0, len(refs), 200):
-        await asyncio.gather(*(_del(c, m) for c, m in refs[i:i + 200]))
+    chats = list(by_chat.items())
+    for i in range(0, len(chats), 50):
+        await asyncio.gather(
+            *(_del_chat(c, ids) for c, ids in chats[i:i + 50]),
+            return_exceptions=True,
+        )
 
     def _clear():
         conn = db_connect()
@@ -4389,7 +4615,7 @@ async def _gate_in_background(bot, chat_id, prompt_message_id, batch_index):
     except Exception as exc:
         if _is_blocked_error(exc):
             if chat_id > 0:
-                await asyncio.to_thread(mark_users_blocked, [chat_id])
+                queue_mark_blocked([chat_id])
         elif not _is_network_error(exc):
             logger.warning("ad gate background failed: %s", exc)
     finally:
@@ -4423,7 +4649,7 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if data == "videos:unlock":
         # পুরনো আনলক বাটন: সব ভিডিও একসাথে, ৫ মিনিট পর
         # চ্যাটের কপি অটো-রিমুভ। আসল ভিডিও মোছে না।
-        asyncio.create_task(_answer_query_quiet(query, "▶️ প্লে করুন হচ্ছে..."))
+        _spawn_interactive(_answer_query_quiet(query, "▶️ প্লে করুন হচ্ছে..."))
         prompt_message_id = (
             query.message.message_id if query.message else None
         )
@@ -4437,14 +4663,14 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         # মেসেজে বাটনের পেজটা বদলে যায়।
         suffix = data.rsplit(":", 1)[1]
         if suffix == "current":
-            asyncio.create_task(_answer_query_quiet(query))
+            _spawn_interactive(_answer_query_quiet(query))
             return
         try:
             page = max(0, int(suffix))
         except ValueError:
             page = 0
-        asyncio.create_task(_answer_query_quiet(query))
-        asyncio.create_task(_page_edit_in_background(query, None, page))
+        _spawn_interactive(_answer_query_quiet(query))
+        _spawn_interactive(_page_edit_in_background(query, None, page))
         return
 
     if (
@@ -4466,11 +4692,11 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         # Handler সাথে সাথে ফেরে — answer আর gate পেছনে যায়,
         # তাই বাটনের ঘূর্ণি/পরের কমান্ড gate পাঠানোর লাইনে
         # আটকায় না। একই range বারবার চাপলে একটাই gate যায়।
-        asyncio.create_task(_answer_query_quiet(query, "▶️ প্লে করুন হচ্ছে..."))
+        _spawn_interactive(_answer_query_quiet(query, "▶️ প্লে করুন হচ্ছে..."))
         prompt_message_id = (
             query.message.message_id if query.message else None
         )
-        asyncio.create_task(_gate_in_background(
+        _spawn_interactive(_gate_in_background(
             context.bot, chat_id, prompt_message_id, batch_index
         ))
         return
@@ -4502,8 +4728,8 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 f"edit_title:{int(data.split(':', 1)[1])}")
         except ValueError:
             pass
-    asyncio.create_task(_answer_query_quiet(query))
-    _spawn(_admin_callback_bg(update, context, data, chat_id))
+    _spawn_interactive(_answer_query_quiet(query))
+    _spawn_interactive(_admin_callback_bg(update, context, data, chat_id))
     return
 
 
@@ -4813,12 +5039,23 @@ async def _admin_callback_work(update, context, data, chat_id):
                 "শেষ হলে জানাব।")
 
             async def _bg_manual_notify():
-                global _manual_notify_sending
+                global _manual_notify_sending, _pending_new_video_since
                 try:
+                    pending_titles = list(_pending_new_video_titles)
+                    _pending_new_video_titles.clear()
+                    _pending_new_video_since = 0.0
+                    if pending_titles:
+                        notify_text = new_video_notification_text(
+                            pending_titles)
+                    else:
+                        total_videos, _v = get_video_stats()
+                        notify_text = (
+                            "🎬 নতুন ভিডিও আপলোড হয়েছে!\n"
+                            f"🎬 মোট {bn_num(total_videos)}টা ভিডিও আছে।\n\n"
+                            "বটে ঢুকে 🎬 ভিডিও দেখুন চাপ দিলেই দেখতে পারবা।"
+                        )
                     sent, failed = await do_broadcast(
-                        context.bot,
-                        "🎬 নতুন ভিডিও আপলোড হয়েছে!\n\n"
-                        "বটে ঢুকে 🎬 ভিডিও দেখুন চাপ দিলেই দেখতে পারবা।",
+                        context.bot, notify_text,
                     )
                     await context.bot.send_message(
                         chat_id=chat_id,
@@ -5164,12 +5401,12 @@ def main():
     application = (
         ApplicationBuilder()
         .token(BOT_TOKEN)
-        .concurrent_updates(True)
-        .connection_pool_size(64)
+        .concurrent_updates(128)
+        .connection_pool_size(32)
         .read_timeout(30)
         .write_timeout(60)
         .connect_timeout(15)
-        .pool_timeout(10)
+        .pool_timeout(5)
         # চালু হলেই pending_deletes sweeper: restart-এর আগে রয়ে
         # যাওয়া মেয়াদ-পেরোনো চ্যাট কপি সাথে সাথে মুছে যায়।
         .post_init(_post_init)
