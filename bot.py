@@ -2151,6 +2151,25 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
     ))
 
 
+async def handle_unknown(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Auto reply: oporichito command / sticker / voice / file ele
+    chup na theke menu-r dike nirdesh dao. Shudhu private chat-e —
+    group-e ager motoi chup (admin video upload chara)."""
+    if update.message is None or (
+        update.message.chat and update.message.chat.type != "private"
+    ):
+        return
+    track_user(update.effective_user)
+    _spawn(_reply_quiet(
+        update.message,
+        "👋 আমি এই মেসেজটা বুঝতে পারিনি।\n"
+        "📥 ভিডিও ডাউনলোড করতে ভিডিওর লিংক পাঠাও, আর 🎬 ভিডিও "
+        "দেখতে নিচের বাটনে চাপ দাও।\n"
+        "মেনু আবার পেতে /start লিখো।",
+        main_menu(update.effective_user.id),
+    ))
+
+
 async def handle_photo(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if update.message is None or (
         update.message.chat and update.message.chat.type != "private"
@@ -4557,6 +4576,11 @@ def main():
         MessageHandler(
             filters.TEXT & ~filters.COMMAND, _timed("text", handle_text)
         )
+    )
+    # Auto reply catch-all: uporer kono handler-e na porle (oporichito
+    # command, sticker, voice, audio, file ityadi) shesh-e eta cholbe.
+    application.add_handler(
+        MessageHandler(filters.ALL & ~filters.StatusUpdate.ALL, _timed("unknown", handle_unknown))
     )
     logger.info("%s cholche...", BOT_NAME)
     application.run_polling()
