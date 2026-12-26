@@ -132,6 +132,7 @@ import threading
 import time
 import uuid
 from datetime import datetime
+from concurrent.futures import ThreadPoolExecutor
 
 try:
     import yt_dlp
@@ -169,6 +170,11 @@ logging.basicConfig(
 logger = logging.getLogger(__name__)
 # httpx-এর INFO লগে বট টোকেনসহ পুরো URL ছাপা হয় — বন্ধ রাখো।
 logging.getLogger("httpx").setLevel(logging.WARNING)
+# Werkzeug প্রতি /play হিট + health ping INFO লগ লিখত — peak-এ
+# হাজার হাজার লাইন stdout-এ, 0.15 CPU-তে সেটাই বড় খরচ।
+logging.getLogger("werkzeug").setLevel(logging.WARNING)
+logging.getLogger("telegram").setLevel(logging.WARNING)
+logging.getLogger("telegram.ext").setLevel(logging.WARNING)
 
 # ---------------- Config (env থেকে, file-এ কখনো টোকেন লিখবে না) ----------------
 
@@ -203,6 +209,7 @@ VIDEO_AUTO_REMOVE_SECONDS = 300  # ৫ মিনিট
 VIDEO_BATCH_SIZE = 20  # একবারে কয়টা ভিডিও আসবে (New/Old ব্যাচ)
 # chat_id -> {"task": asyncio.Task, "token": str}
 _watch_sessions = {}
+_last_home_at = {}  # chat_id -> শেষ হোম মেসেজের সময় (coalesce)
 # chat_id -> New/Old বাটনের মেসেজের id (একটাই থাকবে, পুরনোটা মুছে যায়)
 _watch_buttons_messages = {}
 _buttons_with_expiry = set()  # ব্যাচের মেয়াদে মোছা বাটন মেসেজ
@@ -228,7 +235,7 @@ _views_flushing = False
 def _get_delete_semaphore():
     global _delete_semaphore
     if _delete_semaphore is None:
-        _delete_semaphore = asyncio.Semaphore(8)  # bulk call; rate limiter-এ গতি বাঁধা
+        _delete_semaphore = asyncio.Semaphore(6)  # bulk call; rate limiter-এ গতি বাঁধা
     return _delete_semaphore
 
 
@@ -240,7 +247,7 @@ def _get_broadcast_semaphore():
         # পেত না। এখন ১৫টা সমান্তরাল, কিন্তু নিচের rate
         # limiter মোট গতি ~২৪/সেকেন্ডে বেঁধে রাখে (Telegram
         # সীমা ~৩০/সেকেন্ড) — বাটনের জবাবের জন্য জায়গা থাকে।
-        _broadcast_semaphore = asyncio.Semaphore(15)
+        _broadcast_semaphore = asyncio.Semaphore(10)
     return _broadcast_semaphore
 
 
@@ -258,6 +265,12 @@ class _RateLimiter:
         self._lock = None
 
     async def acquire(self):
+        # পেছনের কাজ (broadcast/delete): বাটনের জবাব বাকি থাকলে
+        # slot বুক করার আগেই সরে দাঁড়াও (সর্বোচ্চ ২ সেকেন্ড)।
+        waited = 0.0
+        while _interactive_pending > 0 and waited < 2.0:
+            await asyncio.sleep(0.1)
+            waited += 0.1
         if self._lock is None:
             self._lock = asyncio.Lock()
         loop = asyncio.get_running_loop()
@@ -270,8 +283,8 @@ class _RateLimiter:
             await asyncio.sleep(wait)
 
 
-_broadcast_rate_limiter = _RateLimiter(24)
-_delete_rate_limiter = _RateLimiter(15)  # delete API call/সেকেন্ড; জবাবের জায়গা থাকে
+_broadcast_rate_limiter = _RateLimiter(14)  # album+জবাব+delete মিলিয়ে Telegram ~30/s সীমার ভেতরে
+_delete_rate_limiter = _RateLimiter(8)  # delete API call/সেকেন্ড; জবাবের জায়গা থাকে
 _panel_inflight = set()  # একই চ্যাটে প্যানেল পাঠানো চললে duplicate চাপ বাদ
 
 
@@ -282,8 +295,8 @@ async def _yield_to_interactive(max_wait=0.3):
     # আর semaphore ছোট বলে তখনও জবাবের লাইন আটকায় না।
     waited = 0.0
     while _interactive_pending > 0 and waited < max_wait:
-        await asyncio.sleep(0.05)
-        waited += 0.05
+        await asyncio.sleep(0.2)
+        waited += 0.2
 
 
 async def _yield_before_album(max_wait=1.5):
@@ -291,8 +304,8 @@ async def _yield_before_album(max_wait=1.5):
     # অল্পক্ষণ সরে দাঁড়াও — জবাবটা আগে যাক, তারপর অ্যালবাম।
     waited = 0.0
     while _interactive_pending > 0 and waited < max_wait:
-        await asyncio.sleep(0.05)
-        waited += 0.05
+        await asyncio.sleep(0.2)
+        waited += 0.2
 
 # ▶️ প্লে করুন এখন WebApp বাটন (২০২৬-১২-১২): সাধারণ URL
 # বাটনে চাপ দিলে Telegram "Open Link" বক্সে কাঁচা অ্যাড লিংক
@@ -677,6 +690,8 @@ def _create_indexes(conn):
         "ON pending_deletes(delete_at)",
         "CREATE INDEX IF NOT EXISTS idx_videos_unique "
         "ON videos(file_unique_id)",
+        "CREATE INDEX IF NOT EXISTS idx_users_joined "
+        "ON users(joined_at DESC, user_id DESC)",
         "CREATE INDEX IF NOT EXISTS idx_broadcast_batch "
         "ON broadcast_messages(batch_id)",
     ):
@@ -825,6 +840,7 @@ class _SharedConnection:
     def __init__(self):
         self._slot = None
         self._ops = 0
+        self._dirty = False
 
     def _get_slot(self):
         if self._slot is None:
@@ -841,6 +857,9 @@ class _SharedConnection:
                     self._get_slot(), method, sql, params
                 )
                 self._ops += 1
+                if not str(sql).lstrip().upper().startswith(
+                        ("SELECT", "PRAGMA")):
+                    self._dirty = True
                 return result
             except Exception as exc:
                 if (
@@ -869,6 +888,7 @@ class _SharedConnection:
             try:
                 conn.commit()
                 self._ops = 0
+                self._dirty = False
                 return
             except Exception as exc:
                 if "busy" in str(exc).lower() and attempt < 5:
@@ -886,7 +906,10 @@ class _SharedConnection:
             # খোলা interactive transaction থাকলে বন্ধ করো — না হলে
             # Turso-তে lock/idle stream আটকে থেকে পরের লেখায়
             # SQLITE_BUSY আর "stream idle" rollback আসে।
-            if slot["conn"] is not None:
+            # শুধু অসমাপ্ত লেখা থাকলেই rollback — আগে প্রতি
+            # close-এই Turso round-trip হতো (SELECT-এর পরেও),
+            # একমাত্র DB স্লট অকারণে আটকে থাকত।
+            if slot["conn"] is not None and self._dirty:
                 try:
                     slot["conn"].rollback()
                 except Exception:
@@ -1032,7 +1055,7 @@ def _track_worker():
     """পেছনের থ্রেডে ইউজার লেখো — কমান্ডের জবাব আটকায় না।
     একসাথে জমা হলে একবারে লেখে (একটাই commit)।"""
     while True:
-        time.sleep(2.0)
+        time.sleep(5.0)
         with _track_queue_lock:
             batch = _track_queue[:]
             del _track_queue[:]
@@ -1222,16 +1245,19 @@ def add_video(file_id, title, file_unique_id=""):
         _drop = globals().get("_drop_admin_screen")
         if _drop:
             _drop("videos:")
-        if _videos_cache is not None:
-            _videos_cache.insert(0, (
-                video_id, file_id, title, 0,
-                datetime.now().isoformat(timespec="seconds"),
-                file_unique_id or "",
-            ))
-            _rebuild_video_index()
-        return video_id, title
+        result = (video_id, title)
     finally:
         conn.close()
+    # Cache/index হালনাগাদ DB স্লট ছাড়ার পরে — index rebuild
+    # O(ভিডিও সংখ্যা), স্লট ধরে রাখলে অন্য DB কাজ আটকায়।
+    if _videos_cache is not None:
+        _videos_cache.insert(0, (
+            result[0], file_id, result[1], 0,
+            datetime.now().isoformat(timespec="seconds"),
+            file_unique_id or "",
+        ))
+        _rebuild_video_index()
+    return result
 
 
 def find_video_by_unique_id(file_unique_id):
@@ -1351,11 +1377,11 @@ def delete_video(video_id):
         _drop = globals().get("_drop_admin_screen")
         if _drop:
             _drop("videos:")
-        if _videos_cache is not None:
-            _videos_cache[:] = [r for r in _videos_cache if r[0] != video_id]
-            _rebuild_video_index()
     finally:
         conn.close()
+    if _videos_cache is not None:
+        _videos_cache[:] = [r for r in _videos_cache if r[0] != video_id]
+        _rebuild_video_index()
 
 
 def _bump_cached_views(video_ids):
@@ -2258,7 +2284,7 @@ async def _reply_quiet(message, text, reply_markup=None, parse_mode=None):
             logger.warning("reply failed: %s", exc)
             return
 
-def _spawn_interactive(coro):
+def _spawn_interactive(coro, name="interactive"):
     """বাটন/কমান্ডের জবাব: pending হিসেবে গণনা হয়, তাই
     ডিলিট/broadcast/অ্যালবাম সরে দাঁড়িয়ে এটাকে আগে যেতে দেয়।"""
     global _interactive_pending
@@ -2266,10 +2292,17 @@ def _spawn_interactive(coro):
 
     async def _run():
         global _interactive_pending
+        _t0 = time.time()
         try:
             await coro
         finally:
             _interactive_pending -= 1
+            _dt = time.time() - _t0
+            if _dt > 2:
+                logger.warning(
+                    "slow reply %s: %.1fs pending=%s active=%s",
+                    name, _dt, _interactive_pending,
+                    _interactive_active)
 
     return _spawn(_run())
 
@@ -2331,7 +2364,7 @@ _admin_text_cache = {}
 _admin_text_refreshing = set()
 _admin_text_lock = threading.Lock()
 _admin_refresh_started = False
-ADMIN_TEXT_REFRESH_SECONDS = 20
+ADMIN_TEXT_REFRESH_SECONDS = 60  # প্রতি 20s-এ 2 Turso query একমাত্র স্লটে চাপ দিত; Stats 60s-এর মধ্যে হালনাগাদ
 
 def _admin_text_refresh_loop():
     """Stats/Users হিসাব পেছনে automatically আপডেট রাখো।
@@ -2606,7 +2639,7 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await menu_video(update, context)
         return
     if text in ("🎬 ভিডিও দেখুন", "🎬 ভিডিও"):
-        _spawn_interactive(show_video_play_prompt(update.message.reply_text))
+        _spawn_interactive(show_video_play_prompt(update.message.reply_text), "range-prompt")
         return
     if text == "📢 অফিসিয়াল Channel":
         _reply_bg(update.message,
@@ -2620,7 +2653,7 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
     if text == "⚙️ অ্যাডমিন প্যানেল":
         if is_admin(user_id):
-            _spawn_interactive(show_admin_panel(update.message.reply_text, update.message.chat_id))
+            _spawn_interactive(show_admin_panel(update.message.reply_text, update.message.chat_id), "panel")
         else:
             _reply_bg(update.message,
                 "❌ শুধু অ্যাডমিন এই অপশন ব্যবহার করতে পারবে।",
@@ -2956,7 +2989,7 @@ def _pending_ops_worker():
     # মেসেজের record/forget বারবার এলে শেষটাই থাকে। একটাই
     # Turso কানেকশন, একটাই commit — user reply আটকায় না।
     while True:
-        time.sleep(0.25)
+        time.sleep(1.0)
         with _pending_ops_lock:
             ops = _pending_ops[:]
             del _pending_ops[:]
@@ -3355,11 +3388,37 @@ async def _post_init(application):
     global _bot_loop, _bot_instance
     _bot_loop = asyncio.get_running_loop()
     _bot_instance = application.bot
+    # to_thread-এর default executor CPU সংখ্যা অনুযায়ী বড় হয়;
+    # 0.15 CPU-তে অনেক থ্রেড GIL-এ মারামারি করে। ৪টাই যথেষ্ট
+    # (DB স্লট একটাই, বাকি কাজ cache/download)।
+    asyncio.get_running_loop().set_default_executor(
+        ThreadPoolExecutor(max_workers=4, thread_name_prefix="bot-db"))
     application.bot_data["pending_delete_sweeper"] = asyncio.create_task(
         _pending_delete_sweeper(application.bot)
     )
+    application.bot_data["load_log"] = asyncio.create_task(
+        _load_log_loop())
     threading.Thread(target=preload_caches, daemon=True).start()
     _start_admin_text_refresh()
+
+
+async def _load_log_loop():
+    """প্রতি ৬০ সেকেন্ডে এক লাইন load হিসাব — পরের slow
+    অভিযোগে অনুমান নয়, লগ দেখেই কারণ বোঝা যাবে।"""
+    while True:
+        await asyncio.sleep(60)
+        try:
+            logger.info(
+                "load: pending_replies=%s active_sends=%s "
+                "bg_tasks=%s sessions=%s play_tokens=%s "
+                "pending_ops=%s track_queue=%s",
+                _interactive_pending, _interactive_active,
+                len(_bg_reply_tasks),
+                sum(len(v) for v in _watch_sessions.values()),
+                len(_play_tokens), len(_pending_ops),
+                len(_track_queue))
+        except Exception:
+            pass
 
 
 async def _send_all_watch_videos_inner(bot, chat_id, message_ids=None,
@@ -3429,7 +3488,7 @@ async def _send_all_watch_videos_inner(bot, chat_id, message_ids=None,
                 ]
                 global _album_send_semaphore
                 if _album_send_semaphore is None:
-                    _album_send_semaphore = asyncio.Semaphore(5)
+                    _album_send_semaphore = asyncio.Semaphore(3)
                 messages = None
                 await _yield_before_album()
                 for _attempt in range(3):
@@ -3437,8 +3496,8 @@ async def _send_all_watch_videos_inner(bot, chat_id, message_ids=None,
                         async with _album_send_semaphore:
                             messages = await bot.send_media_group(
                                 chat_id=chat_id, media=media,
-                                read_timeout=120, write_timeout=120,
-                                connect_timeout=30, pool_timeout=30,
+                                read_timeout=60, write_timeout=60,
+                                connect_timeout=15, pool_timeout=15,
                             )
                         break
                     except Exception as _exc:
@@ -3649,7 +3708,9 @@ async def _run_video_watch_session(
             await _delete_chat_messages(bot, chat_id, message_ids)
             # হোম মেসেজ শুধু তখনই, যখন আর কোনো ব্যাচ চলছে না —
             # অন্য ব্যাচের ভিডিও থাকা অবস্থায় হোম পাঠানো হবে না।
-            if chat_id > 0 and not _watch_sessions.get(chat_id):
+            if chat_id > 0 and not _watch_sessions.get(chat_id) \
+                    and time.time() - _last_home_at.get(chat_id, 0) > 120:
+                _last_home_at[chat_id] = time.time()
                 if _watch_buttons_messages.get(chat_id) in message_ids:
                     _watch_buttons_messages.pop(chat_id, None)
                 try:
@@ -4818,7 +4879,7 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         except ValueError:
             page = 0
         _spawn_interactive(_answer_query_quiet(query))
-        _spawn_interactive(_page_edit_in_background(query, None, page))
+        _spawn_interactive(_page_edit_in_background(query, None, page), "page-edit")
         return
 
     if (
@@ -4846,7 +4907,7 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         )
         _spawn_interactive(_gate_in_background(
             context.bot, chat_id, prompt_message_id, batch_index
-        ))
+        ), "gate")
         return
 
     # এরপরের সবকিছু শুধু অ্যাডমিনের জন্য।
@@ -4877,7 +4938,7 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         except ValueError:
             pass
     _spawn_interactive(_answer_query_quiet(query))
-    _spawn_interactive(_admin_callback_bg(update, context, data, chat_id))
+    _spawn_interactive(_admin_callback_bg(update, context, data, chat_id), "admin-callback")
     return
 
 
@@ -5549,12 +5610,12 @@ def main():
     application = (
         ApplicationBuilder()
         .token(BOT_TOKEN)
-        .concurrent_updates(128)
-        .connection_pool_size(64)  # album/broadcast/delete মিলিয়ে 32 ভরে গেলে panel-এর জবাব pool_timeout-এ মরে যেত
-        .read_timeout(30)
-        .write_timeout(60)
-        .connect_timeout(15)
-        .pool_timeout(20)
+        .concurrent_updates(32)  # 128টা handler 0.15 CPU-তে সবাইকে ধীর করে; handler এমনিতেই জবাব পেছনে পাঠায়
+        .connection_pool_size(40)  # album/broadcast/delete মিলিয়ে 32 ভরে গেলে panel-এর জবাব pool_timeout-এ মরে যেত
+        .read_timeout(20)
+        .write_timeout(40)
+        .connect_timeout(10)
+        .pool_timeout(10)
         # চালু হলেই pending_deletes sweeper: restart-এর আগে রয়ে
         # যাওয়া মেয়াদ-পেরোনো চ্যাট কপি সাথে সাথে মুছে যায়।
         .post_init(_post_init)
