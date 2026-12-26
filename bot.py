@@ -228,7 +228,7 @@ _views_flushing = False
 def _get_delete_semaphore():
     global _delete_semaphore
     if _delete_semaphore is None:
-        _delete_semaphore = asyncio.Semaphore(3)
+        _delete_semaphore = asyncio.Semaphore(8)  # bulk call; rate limiter-এ গতি বাঁধা
     return _delete_semaphore
 
 
@@ -271,9 +271,11 @@ class _RateLimiter:
 
 
 _broadcast_rate_limiter = _RateLimiter(24)
+_delete_rate_limiter = _RateLimiter(15)  # delete API call/সেকেন্ড; জবাবের জায়গা থাকে
+_panel_inflight = set()  # একই চ্যাটে প্যানেল পাঠানো চললে duplicate চাপ বাদ
 
 
-async def _yield_to_interactive(max_wait=8.0):
+async def _yield_to_interactive(max_wait=0.3):
     # ডিলিট/broadcast-এর মতো পেছনের কাজ: বাটনের জবাব বাকি
     # থাকলে সরে দাঁড়াও, যাতে panel/range/play চাপ ~১ সেকেন্ডে
     # জবাব পায়। সর্বোচ্চ max_wait পর নিজেই এগোয় (অনাহার নয়),
@@ -2248,8 +2250,10 @@ async def _reply_quiet(message, text, reply_markup=None, parse_mode=None):
             if wait is not None and attempt < 2:
                 await asyncio.sleep(min(float(wait) + 0.5, 30))
                 continue
-            if _is_network_error(exc) and attempt == 0:
-                await asyncio.sleep(1)
+            if (_is_network_error(exc)
+                    or "pool" in type(exc).__name__.lower()
+                    or "pool" in str(exc).lower()) and attempt < 2:
+                await asyncio.sleep(0.5 * (attempt + 1))
                 continue
             logger.warning("reply failed: %s", exc)
             return
@@ -2616,7 +2620,7 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
     if text == "⚙️ অ্যাডমিন প্যানেল":
         if is_admin(user_id):
-            _spawn_interactive(show_admin_panel(update.message.reply_text))
+            _spawn_interactive(show_admin_panel(update.message.reply_text, update.message.chat_id))
         else:
             _reply_bg(update.message,
                 "❌ শুধু অ্যাডমিন এই অপশন ব্যবহার করতে পারবে।",
@@ -3046,7 +3050,7 @@ def get_due_pending_deletes(now=None):
     try:
         return conn.execute(
             "SELECT chat_id, message_id, delete_at FROM pending_deletes "
-            "WHERE delete_at <= ? ORDER BY delete_at LIMIT 3000",
+            "WHERE delete_at <= ? ORDER BY delete_at LIMIT 6000",
             (float(now),),
         ).fetchall()
     except Exception as exc:
@@ -3110,53 +3114,74 @@ async def _delete_one_chat_message(bot, chat_id, message_id):
     return True
 
 
+def _delete_is_chat_gone_failure(exc):
+    """চ্যাটটাই নেই/ব্লক — ওই চ্যাটের সব হিসাব শেষ বলে ধরা যায়।"""
+    text = str(exc).lower()
+    return any(hint in text for hint in (
+        "chat not found", "bot was blocked", "user is deactivated",
+        "bot can't initiate conversation",
+    ))
+
+
 async def _bulk_delete(bot, chat_id, message_ids):
-    """এক চ্যাটের অনেক মেসেজ একটাই API call-এ মোছো
-    (deleteMessages, সর্বোচ্চ ১০০টা)।
-    Returns ব্যর্থ id-র list (খালি = সব শেষ)। Bulk call একটা
-    খারাপ id-র জন্য আটকে গেলে (আগেই মোছা/৪৮ ঘণ্টার বেশি
-    পুরনো) পুরো ব্যাচ বাদ না দিয়ে একটা একটা করে চেষ্টা হয় —
-    যেগুলো মোছা যায় মুছবে, স্থায়ী ব্যর্থগুলো শেষ বলে ধরা হয়,
-    সাময়িক ব্যর্থগুলো ফেরত যায় পরে আবার চেষ্টার জন্য।"""
+    """এক চ্যাটের অনেক মেসেজ bulk deleteMessages-এ মোছো (সর্বোচ্চ ১০০)।
+    Returns ব্যর্থ id-র list (খালি = সব শেষ/স্থায়ীভাবে অসম্ভব)।
+
+    আগে bulk একটা খারাপ id-তে আটকালে একটা একটা করে ১০০টা পর্যন্ত
+    sequential call হতো — delete semaphore-এর slot মিনিট ধরে আটকে
+    থেকে হাজার হাজার pending delete জমে যেত। এখন:
+    - চ্যাট gone/blocked হলে পুরো চ্যাট শেষ (আর চেষ্টা নয়),
+    - খারাপ id থাকলে bisect: অর্ধেক অর্ধেক করে ভাগ — খারাপটা
+      আলাদা হয় O(log n) call-এ, ভালোগুলো bulk-এই মুছে যায়,
+    - প্রতিটা API call rate limiter (১৫/সেকেন্ড) দিয়ে যায়,
+      তাই বাটনের জবাবের লাইন আটকায় না।
+    হিসাব (pending row) সরানো হয় শুধু এখানে সফল/স্থায়ী ধরা
+    id-গুলোর জন্য, ডাকার জায়গায়।"""
     ids = [int(m) for m in message_ids if m]
     failed = []
     if not ids:
         return failed
     delete_many = getattr(bot, "delete_messages", None)
 
-    async def _one_by_one(chunk):
-        bad = []
-        for mid in chunk:
-            try:
-                await bot.delete_message(chat_id=chat_id, message_id=mid)
-            except Exception as exc:
-                if not _delete_is_permanent_failure(exc):
-                    bad.append(mid)
-        return bad
-
-    for k in range(0, len(ids), 100):
-        chunk = ids[k:k + 100]
-        if delete_many is None or len(chunk) == 1:
-            failed.extend(await _one_by_one(chunk))
-            continue
+    async def _call(chunk):
+        """একটা call; Returns None=সফল, 'gone', 'bad', 'retry'।"""
+        await _delete_rate_limiter.acquire()
         try:
-            await delete_many(chat_id=chat_id, message_ids=chunk)
-            continue
+            if delete_many is not None and len(chunk) > 1:
+                await delete_many(chat_id=chat_id, message_ids=chunk)
+            else:
+                await bot.delete_message(
+                    chat_id=chat_id, message_id=chunk[0])
+            return None
         except Exception as exc:
+            if _delete_is_chat_gone_failure(exc):
+                return "gone"
             wait = getattr(exc, "retry_after", None)
             if wait is not None:
                 await asyncio.sleep(min(float(wait) + 0.5, 30))
-                try:
-                    await delete_many(chat_id=chat_id, message_ids=chunk)
-                    continue
-                except Exception:
-                    failed.extend(chunk)
-                    continue
+                return await _call(chunk)
             if _is_network_error(exc):
-                failed.extend(chunk)
-                continue
-            # একটা খারাপ id পুরো bulk আটকেছে — একটা একটা করে।
-            failed.extend(await _one_by_one(chunk))
+                return "retry"
+            if _delete_is_permanent_failure(exc):
+                return "bad"
+            return "retry"
+
+    async def _solve(chunk):
+        result = await _call(chunk)
+        if result is None or result == "gone":
+            return
+        if result == "retry":
+            failed.extend(chunk)
+            return
+        # "bad": এই chunk-এ খারাপ id আছে।
+        if len(chunk) == 1:
+            return  # স্থায়ী ব্যর্থ — হিসাব সরবে
+        mid = len(chunk) // 2
+        await _solve(chunk[:mid])
+        await _solve(chunk[mid:])
+
+    for k in range(0, len(ids), 100):
+        await _solve(ids[k:k + 100])
     return failed
 
 
@@ -3247,11 +3272,20 @@ async def sweep_pending_deletes(bot, now=None):
         if failed:
             queue_pending_deletes(chat_id, failed, time.time() + 60)
 
-    chats = list(by_chat.items())
-    for i in range(0, len(chats), 50):
-        await asyncio.gather(
-            *(_one_chat(c, ids) for c, ids in chats[i:i + 50]),
-            return_exceptions=True,
+    # সব চ্যাট একসাথে লাইনে — semaphore (৮) + rate limiter
+    # (১৫ call/সেকেন্ড) গতি বাঁধে। আগে ৫০ চ্যাটের chunk
+    # barrier ছিল: একটা ধীর চ্যাট পরের ৫০টাকে আটকে রাখত,
+    # আর প্রতি চ্যাটে interactive-এর জন্য ৮ সেকেন্ড পর্যন্ত
+    # অপেক্ষা — peak-এ হাজার চ্যাট মানেই মিনিটের পর মিনিট।
+    _t0 = time.time()
+    await asyncio.gather(
+        *(_one_chat(c, ids) for c, ids in by_chat.items()),
+        return_exceptions=True,
+    )
+    if len(due) >= 200:
+        logger.info(
+            "pending_deletes drain: due=%s done=%s chats=%s %.1fs",
+            len(due), done, len(by_chat), time.time() - _t0,
         )
     try:
         await asyncio.to_thread(flush_pending_views)
@@ -3264,13 +3298,16 @@ async def _pending_delete_sweeper(bot):
     """পেছনে চলা sweeper: চালু হওয়ার সাথে সাথে একবার (restart-এর
     আগে রয়ে যাওয়া কপি মুছতে), তারপর প্রতি ৩০ সেকেন্ডে।"""
     while True:
+        done = 0
         try:
-            await sweep_pending_deletes(bot)
+            done = await sweep_pending_deletes(bot)
         except asyncio.CancelledError:
             raise
         except Exception as exc:
             logger.warning("pending delete sweep failed: %s", exc)
-        await asyncio.sleep(PENDING_DELETE_SWEEP_SECONDS)
+        # বড় backlog শেষ হলে সাথে সাথে আবার — ১৫ সেকেন্ড
+        # বসে থাকলে জমা কপি শেষ হতে দেরি হয়।
+        await asyncio.sleep(1 if done >= 500 else PENDING_DELETE_SWEEP_SECONDS)
 
 
 _delayed_delete_buckets = {}  # (chat_id, delete_at সেকেন্ড) -> [ids, task]
@@ -4347,18 +4384,43 @@ async def _admin_screen(key, builder, *args):
     return result
 
 
-async def show_admin_panel(send_func):
-    text, markup = admin_panel_cached()
-    for attempt in range(3):
-        try:
-            await send_func(text, reply_markup=markup)
+async def show_admin_panel(send_func, chat_id=None):
+    """প্যানেল পাঠাও — কখনো চুপচাপ হারাবে না।
+
+    আগে pool ভরা থাকলে (album/broadcast/delete-এ ৩২টা
+    connection শেষ) pool_timeout-এ panel মরে যেত, retry
+    ছিল শুধু flood-এর জন্য — অ্যাডমিন ২০ বার চাপলেও জবাব
+    আসত না। এখন network/pool সমস্যায় কয়েকবার আবার চেষ্টা,
+    আর একই চ্যাটে পাঠানো চললে duplicate চাপ বাদ (২০টা
+    প্যানেল একসাথে আসবে না)।"""
+    if chat_id is not None:
+        if chat_id in _panel_inflight:
             return
-        except Exception as exc:
-            wait = getattr(exc, "retry_after", None)
-            if wait is not None and attempt < 2:
-                await asyncio.sleep(min(float(wait) + 0.5, 30))
-                continue
-            raise
+        _panel_inflight.add(chat_id)
+    try:
+        text, markup = admin_panel_cached()
+        for attempt in range(6):
+            try:
+                await send_func(text, reply_markup=markup)
+                return
+            except Exception as exc:
+                if _is_blocked_error(exc):
+                    return
+                wait = getattr(exc, "retry_after", None)
+                if wait is not None and attempt < 5:
+                    await asyncio.sleep(min(float(wait) + 0.5, 30))
+                    continue
+                if (_is_network_error(exc)
+                        or "pool" in type(exc).__name__.lower()
+                        or "pool" in str(exc).lower()
+                        or "timed out" in str(exc).lower()) and attempt < 5:
+                    await asyncio.sleep(0.5 * (attempt + 1))
+                    continue
+                logger.warning("admin panel send failed: %s", exc)
+                return
+    finally:
+        if chat_id is not None:
+            _panel_inflight.discard(chat_id)
 
 
 def admin_help_text():
@@ -5359,7 +5421,7 @@ async def _admin_only(update):
 async def cmd_admin(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not await _admin_only(update):
         return
-    await show_admin_panel(update.message.reply_text)
+    await show_admin_panel(update.message.reply_text, update.message.chat_id)
 
 
 async def cmd_setad(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -5488,11 +5550,11 @@ def main():
         ApplicationBuilder()
         .token(BOT_TOKEN)
         .concurrent_updates(128)
-        .connection_pool_size(32)
+        .connection_pool_size(64)  # album/broadcast/delete মিলিয়ে 32 ভরে গেলে panel-এর জবাব pool_timeout-এ মরে যেত
         .read_timeout(30)
         .write_timeout(60)
         .connect_timeout(15)
-        .pool_timeout(5)
+        .pool_timeout(20)
         # চালু হলেই pending_deletes sweeper: restart-এর আগে রয়ে
         # যাওয়া মেয়াদ-পেরোনো চ্যাট কপি সাথে সাথে মুছে যায়।
         .post_init(_post_init)
