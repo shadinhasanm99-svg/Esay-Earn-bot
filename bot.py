@@ -346,6 +346,72 @@ _db_pool_rr = 0
 _videos_cache = None      # get_all_videos()-এর সারি, None = ক্যাশ খালি
 _ad_links_cache = None    # get_ad_links()-এর সারি, None = ক্যাশ খালি
 _seen_users = {}          # user_id -> (username, first_name) লেখা হয়ে গেছে
+_blocked_users = set()    # বট ব্লক করেছে — broadcast/notify এদের কাছে আর যাবে না
+
+
+def _is_blocked_error(exc):
+    """ইউজার বট ব্লক করেছে / অ্যাকাউন্ট মুছে গেছে / চ্যাট আর নেই।"""
+    if type(exc).__name__ == "Forbidden":
+        return True
+    text = str(exc).lower()
+    return any(hint in text for hint in (
+        "bot was blocked", "user is deactivated", "chat not found",
+        "bot can't initiate conversation",
+    ))
+
+
+def _is_network_error(exc):
+    """সাময়িক নেট সমস্যা (httpx.ReadError ইত্যাদি) — আবার চেষ্টা করা যায়।"""
+    if type(exc).__name__ in ("NetworkError", "TimedOut", "ReadError",
+                              "ConnectError", "RemoteProtocolError"):
+        return True
+    text = str(exc).lower()
+    return any(hint in text for hint in (
+        "httpx", "readerror", "connection reset", "network error",
+    ))
+
+
+def mark_users_blocked(user_ids):
+    """ব্লক করা ইউজারদের DB-তে চিহ্নিত করো (একটাই কানেকশন, ব্যাচে)।
+
+    পরের broadcast/notify থেকে এরা বাদ যাবে, তাই প্রতিবার
+    Forbidden খেয়ে লগ ভরবে না। ইউজার আবার বটে এলে
+    track_user নিজে থেকেই চিহ্ন তুলে দেবে। থ্রেড থেকে ডাকো।
+    """
+    ids = [int(u) for u in dict.fromkeys(user_ids) if u and int(u) > 0]
+    if not ids:
+        return 0
+    _blocked_users.update(ids)
+    conn = db_connect()
+    try:
+        for i in range(0, len(ids), 100):
+            chunk = ids[i:i + 100]
+            marks = ",".join("?" for _ in chunk)
+            try:
+                conn.execute(
+                    f"UPDATE users SET blocked = 1 WHERE user_id IN ({marks})",
+                    chunk,
+                )
+            except Exception:
+                # পুরনো DB-তে কলাম না থাকলে যোগ করে আবার চেষ্টা।
+                try:
+                    conn.execute(
+                        "ALTER TABLE users ADD COLUMN "
+                        "blocked INTEGER NOT NULL DEFAULT 0")
+                    conn.commit()
+                    conn.execute(
+                        f"UPDATE users SET blocked = 1 "
+                        f"WHERE user_id IN ({marks})", chunk)
+                except Exception as exc:
+                    logger.warning("mark blocked failed: %s", exc)
+                    return 0
+        conn.commit()
+    except Exception as exc:
+        logger.warning("mark blocked failed: %s", exc)
+        return 0
+    finally:
+        conn.close()
+    return len(ids)
 _ad_rotation_counter = None  # মেমরিতে ঘূর্ণন গণনা, প্রথমবার ডেটাবেস থেকে
 _settings_cache = None  # সব settings মেমরিতে (2026-12-25 speed fix)
 _pending_view_ids = []  # ভিউ জমিয়ে একবারে লেখা হয়
@@ -457,7 +523,8 @@ def _ensure_tables(conn):
     conn.execute(
         "CREATE TABLE IF NOT EXISTS users ("
         "user_id INTEGER PRIMARY KEY, "
-        "username TEXT, first_name TEXT, joined_at TEXT)"
+        "username TEXT, first_name TEXT, joined_at TEXT, "
+        "blocked INTEGER NOT NULL DEFAULT 0)"
     )
     conn.execute(
         "CREATE TABLE IF NOT EXISTS videos ("
@@ -735,7 +802,8 @@ def init_db():
         conn.execute(
             "CREATE TABLE IF NOT EXISTS users ("
             "user_id INTEGER PRIMARY KEY, "
-            "username TEXT, first_name TEXT, joined_at TEXT)"
+            "username TEXT, first_name TEXT, joined_at TEXT, "
+            "blocked INTEGER NOT NULL DEFAULT 0)"
         )
         # ভিডিও দেখার ফিচার: আপলোড করা ভিডিও আর সেটিংস (অ্যাড লিংক)
         # একই ডেটাবেসে থাকে — Turso থাকলে সেখানে, না হলে ফাইলে।
@@ -751,6 +819,14 @@ def init_db():
         try:
             conn.execute(
                 "ALTER TABLE videos ADD COLUMN file_unique_id TEXT"
+            )
+            conn.commit()
+        except Exception:
+            pass  # কলাম আগেই আছে — ঠিক আছে
+        try:
+            conn.execute(
+                "ALTER TABLE users ADD COLUMN "
+                "blocked INTEGER NOT NULL DEFAULT 0"
             )
             conn.commit()
         except Exception:
@@ -859,7 +935,8 @@ def _track_worker():
                 "INSERT INTO users (user_id, username, first_name, joined_at) "
                 "VALUES (?, ?, ?, ?) "
                 "ON CONFLICT(user_id) DO UPDATE SET "
-                "username=excluded.username, first_name=excluded.first_name",
+                "username=excluded.username, "
+                "first_name=excluded.first_name, blocked=0",
                 [
                     (uid, un, fn, now)
                     for uid, (un, fn) in latest.items()
@@ -890,6 +967,10 @@ def track_user(user):
     # লিখবে)। লেখাটা পেছনের থ্রেডে হয়, তাই নতুন ইউজার এলেও
     # কমান্ডের জবাব ডেটাবেসের জন্য অপেক্ষা করে না।
     seen_key = (user.username or "", user.first_name or "")
+    if user.id in _blocked_users:
+        # ব্লক তুলে আবার এসেছে — DB-র চিহ্ন তুলতে আবার লিখতে হবে।
+        _blocked_users.discard(user.id)
+        _seen_users.pop(user.id, None)
     if _seen_users.get(user.id) == seen_key:
         return
     _seen_users[user.id] = seen_key
@@ -913,13 +994,23 @@ def preload_caches():
         extra_admin_ids(force=True)
         conn = db_connect()
         try:
-            rows = conn.execute(
-                "SELECT user_id, username, first_name FROM users"
-            ).fetchall()
-            for uid, username, first_name in rows:
+            try:
+                rows = conn.execute(
+                    "SELECT user_id, username, first_name, "
+                    "COALESCE(blocked, 0) FROM users"
+                ).fetchall()
+            except Exception:
+                rows = [
+                    (*row, 0) for row in conn.execute(
+                        "SELECT user_id, username, first_name FROM users"
+                    ).fetchall()
+                ]
+            for uid, username, first_name, blocked in rows:
                 _seen_users.setdefault(
                     uid, (username or "", first_name or "")
                 )
+                if blocked:
+                    _blocked_users.add(uid)
             logger.info("preload: %s users, caches warm", len(rows))
         finally:
             conn.close()
@@ -927,11 +1018,27 @@ def preload_caches():
         logger.warning("preload_caches failed: %s", exc)
 
 
-def get_all_user_ids():
+def get_all_user_ids(include_blocked=False):
+    """Broadcast/notify-র তালিকা — ব্লক করা ইউজার বাদ।
+
+    Export-এ সবাইকে রাখতে include_blocked=True দাও।
+    """
     conn = db_connect()
     try:
-        rows = conn.execute("SELECT user_id FROM users ORDER BY user_id").fetchall()
-        return [row[0] for row in rows]
+        if include_blocked:
+            rows = conn.execute(
+                "SELECT user_id FROM users ORDER BY user_id").fetchall()
+        else:
+            try:
+                rows = conn.execute(
+                    "SELECT user_id FROM users "
+                    "WHERE COALESCE(blocked, 0) = 0 ORDER BY user_id"
+                ).fetchall()
+            except Exception:
+                rows = conn.execute(
+                    "SELECT user_id FROM users ORDER BY user_id").fetchall()
+        return [row[0] for row in rows
+                if include_blocked or row[0] not in _blocked_users]
     finally:
         conn.close()
 
@@ -1862,18 +1969,39 @@ _recent_starts = {}
 
 def _spawn(coro):
     """জবাব পেছনে পাঠাও — handler সাথে সাথে ফেরে, পরের
-    কমান্ড লাইনে আটকায় না।"""
+    কমান্ড লাইনে আটকায় না। Task-এর exception এখানেই ধরা হয়,
+    না হলে "Task exception was never retrieved" লগে আসে।"""
     task = asyncio.ensure_future(coro)
     _bg_reply_tasks.add(task)
-    task.add_done_callback(_bg_reply_tasks.discard)
+
+    def _done(done_task):
+        _bg_reply_tasks.discard(done_task)
+        if done_task.cancelled():
+            return
+        exc = done_task.exception()
+        if exc is not None and not _is_blocked_error(exc):
+            logger.warning("background task failed: %s", exc)
+
+    task.add_done_callback(_done)
     return task
 
 async def _reply_quiet(message, text, reply_markup=None, parse_mode=None):
-    try:
-        await message.reply_text(
-            text, reply_markup=reply_markup, parse_mode=parse_mode)
-    except Exception as exc:
-        logger.warning("reply failed: %s", exc)
+    for attempt in range(2):
+        try:
+            await message.reply_text(
+                text, reply_markup=reply_markup, parse_mode=parse_mode)
+            return
+        except Exception as exc:
+            if _is_blocked_error(exc):
+                chat_id = getattr(message, "chat_id", 0) or 0
+                if chat_id > 0:
+                    await asyncio.to_thread(mark_users_blocked, [chat_id])
+                return
+            if _is_network_error(exc) and attempt == 0:
+                await asyncio.sleep(1)
+                continue
+            logger.warning("reply failed: %s", exc)
+            return
 
 def _reply_bg(message, text, reply_markup=None, parse_mode=None):
     """জবাব পেছনে পাঠাও — handler সাথে সাথে ফেরে।"""
@@ -1896,11 +2024,22 @@ async def _confirm_and_delete_upload(bot, message, text, reply_markup=None):
 
 
 async def _send_quiet(bot, chat_id, text, reply_markup=None):
-    try:
-        await bot.send_message(
-            chat_id=chat_id, text=text, reply_markup=reply_markup)
-    except Exception as exc:
-        logger.warning("send failed: %s", exc)
+    for attempt in range(2):
+        try:
+            await bot.send_message(
+                chat_id=chat_id, text=text, reply_markup=reply_markup)
+            return
+        except Exception as exc:
+            if _is_blocked_error(exc):
+                if chat_id and int(chat_id) > 0:
+                    await asyncio.to_thread(
+                        mark_users_blocked, [int(chat_id)])
+                return
+            if _is_network_error(exc) and attempt == 0:
+                await asyncio.sleep(1)
+                continue
+            logger.warning("send failed: %s", exc)
+            return
 
 def _background_handler(func):
     """কমান্ড/আপলোড handler পেছনে চালাও — পরের কমান্ড
@@ -2674,7 +2813,8 @@ async def _delete_one_chat_message(bot, chat_id, message_id):
     except Exception as exc:
         if _delete_is_permanent_failure(exc):
             return True
-        logger.warning("Watch message delete failed chat=%s msg=%s: %s", chat_id, message_id, exc)
+        if not _is_network_error(exc):
+            logger.warning("Watch message delete failed chat=%s msg=%s: %s", chat_id, message_id, exc)
         # সাময়িক সমস্যা হলে ১ মিনিট পর আবার চেষ্টার জন্য ফিরিয়ে রাখো।
         _delete_claimed.discard(claim)
         _delete_db_claimed.discard(claim)
@@ -2716,10 +2856,11 @@ async def _delete_chat_messages(bot, chat_id, message_ids):
             except Exception as exc:
                 if _delete_is_permanent_failure(exc):
                     return
-                logger.warning(
-                    "Watch message delete failed chat=%s msg=%s: %s",
-                    chat_id, message_id, exc,
-                )
+                if not _is_network_error(exc):
+                    logger.warning(
+                        "Watch message delete failed chat=%s msg=%s: %s",
+                        chat_id, message_id, exc,
+                    )
                 _delete_claimed.discard((chat_id, message_id))
                 _delete_db_claimed.discard((chat_id, message_id))
                 queue_pending_deletes(
@@ -2854,15 +2995,25 @@ async def _send_all_watch_videos_inner(bot, chat_id, message_ids=None,
         batch_label += " (সবচেয়ে নতুন)"
     sent = 0
     failed = 0
-    header = await bot.send_message(
-        chat_id=chat_id,
-        text=(
-            f"{batch_label} (মোট {bn_num(total)}টা ভিডিও)\n"
-            f"⏳ {video_auto_remove_text()} পর এগুলো "
-            "চ্যাট থেকে অটোমেটিক মুছে যাবে। আরো দেখতে নিচের "
-            "নম্বরের বাটনগুলো থেকে পছন্দের range চাপ দাও।"
-        ),
-    )
+    try:
+        header = await bot.send_message(
+            chat_id=chat_id,
+            text=(
+                f"{batch_label} (মোট {bn_num(total)}টা ভিডিও)\n"
+                f"⏳ {video_auto_remove_text()} পর এগুলো "
+                "চ্যাট থেকে অটোমেটিক মুছে যাবে। আরো দেখতে নিচের "
+                "নম্বরের বাটনগুলো থেকে পছন্দের range চাপ দাও।"
+            ),
+        )
+    except Exception as exc:
+        if _is_blocked_error(exc):
+            if chat_id > 0:
+                await asyncio.to_thread(mark_users_blocked, [chat_id])
+            return message_ids, 0, len(rows)
+        if _is_network_error(exc):
+            logger.warning("watch header network error: %s", exc)
+            return message_ids, 0, len(rows)
+        raise
     message_ids.append(header.message_id)
     queue_pending_deletes( chat_id, [header.message_id], delete_at)
     _schedule_delayed_delete(bot, chat_id, [header.message_id], delete_at)
@@ -2909,6 +3060,11 @@ async def _send_all_watch_videos_inner(bot, chat_id, message_ids=None,
                 sent += len(chunk)
                 continue
             except Exception as exc:
+                if _is_blocked_error(exc):
+                    if chat_id > 0:
+                        await asyncio.to_thread(
+                            mark_users_blocked, [chat_id])
+                    return message_ids, sent, failed + len(chunk)
                 if "timed out" in str(exc).lower() or "timeout" in type(exc).__name__.lower():
                     # Timeout হলেও অ্যালবামটা Telegram-এ পৌঁছে যেতে
                     # পারে — আবার পাঠালে ডুপ্লিকেট কপি আসবে যার
@@ -2935,9 +3091,10 @@ async def _send_all_watch_videos_inner(bot, chat_id, message_ids=None,
                     )
                 except Exception as _exc:
                     _wait = getattr(_exc, "retry_after", None)
-                    if _wait is None:
+                    if _wait is None and not _is_network_error(_exc):
                         raise
-                    await asyncio.sleep(float(_wait) + 1)
+                    await asyncio.sleep(
+                        float(_wait) + 1 if _wait else 1)
                     message = await bot.send_video(
                         chat_id=chat_id,
                         video=file_id,
@@ -2954,7 +3111,13 @@ async def _send_all_watch_videos_inner(bot, chat_id, message_ids=None,
                 increment_views(video_id)
                 sent += 1
             except Exception as exc:
-                logger.warning("Watch video send failed: %s", exc)
+                if _is_blocked_error(exc):
+                    if chat_id > 0:
+                        await asyncio.to_thread(
+                            mark_users_blocked, [chat_id])
+                    return message_ids, sent, failed + 1
+                if not _is_network_error(exc):
+                    logger.warning("Watch video send failed: %s", exc)
                 failed += 1
     return message_ids, sent, failed
 
@@ -3061,7 +3224,12 @@ async def _run_video_watch_session(
         # আগের ব্যাচের ভিডিও সাথে সাথে মুছে যাবে না।
         raise
     except Exception as exc:
-        logger.warning("Video watch session failed: %s", exc)
+        if _is_blocked_error(exc):
+            if chat_id > 0:
+                await asyncio.to_thread(mark_users_blocked, [chat_id])
+            return
+        if not _is_network_error(exc):
+            logger.warning("Video watch session failed: %s", exc)
         try:
             message = await bot.send_message(
                 chat_id=chat_id,
@@ -3259,10 +3427,17 @@ async def _show_video_ad_gate_inner(bot, chat_id, prompt_message_id=None,
                 )
                 empty_message_id = message.message_id
         except Exception:
-            message = await bot.send_message(
-                chat_id=chat_id, text=EMPTY_VIDEOS_TEXT
-            )
-            empty_message_id = message.message_id
+            try:
+                message = await bot.send_message(
+                    chat_id=chat_id, text=EMPTY_VIDEOS_TEXT
+                )
+                empty_message_id = message.message_id
+            except Exception as exc:
+                if _is_blocked_error(exc) and chat_id > 0:
+                    await asyncio.to_thread(mark_users_blocked, [chat_id])
+                elif not _is_network_error(exc):
+                    logger.warning("ad gate empty send failed: %s", exc)
+                return
         if empty_message_id:
             queue_pending_deletes( 
                 chat_id, [empty_message_id],
@@ -3319,9 +3494,24 @@ async def _show_video_ad_gate_inner(bot, chat_id, prompt_message_id=None,
     # গেটটা সবসময় নতুন মেসেজ হিসেবে পাঠাও — পুরনো প্রম্পট
     # edit করলে দ্বিতীয়বার অ্যাড বাটন চোখে পড়ে না / edit
     # fail হলে অ্যাডই আসে না। নতুন মেসেজে প্রতিবার আসবে।
-    message = await bot.send_message(
-        chat_id=chat_id, text=text, reply_markup=markup
-    )
+    message = None
+    for attempt in range(2):
+        try:
+            message = await bot.send_message(
+                chat_id=chat_id, text=text, reply_markup=markup
+            )
+            break
+        except Exception as exc:
+            if _is_blocked_error(exc):
+                # ইউজার বট ব্লক করেছে — চুপচাপ বাদ, চিহ্ন দিয়ে রাখো।
+                if chat_id > 0:
+                    await asyncio.to_thread(mark_users_blocked, [chat_id])
+                return
+            if _is_network_error(exc) and attempt == 0:
+                await asyncio.sleep(1)
+                continue
+            logger.warning("ad gate send failed: %s", exc)
+            return
     gate_message_id = message.message_id
     set_play_token_gate(play_token, gate_message_id)
     logger.debug(
@@ -3733,12 +3923,14 @@ async def do_broadcast(bot, text):
     user_ids = await asyncio.to_thread(get_all_user_ids)
     sent = 0
     failed = 0
+    blocked_ids = []
+    other_failed = 0
     sem = _get_broadcast_semaphore()
     batch_id = int(time.time() * 1000)
     sent_refs = []
 
     async def _send(uid):
-        nonlocal sent, failed
+        nonlocal sent, failed, other_failed
         await _yield_to_interactive()
         async with sem:
             for attempt in range(3):
@@ -3748,16 +3940,34 @@ async def do_broadcast(bot, text):
                     sent += 1
                     return
                 except Exception as exc:
+                    if _is_blocked_error(exc):
+                        # ব্লক করা ইউজার: চিহ্ন দিয়ে রাখো, পরের
+                        # broadcast-এ আর চেষ্টাই হবে না। প্রতি
+                        # ইউজারের লগ নয় — শেষে এক লাইনে হিসাব।
+                        blocked_ids.append(uid)
+                        failed += 1
+                        return
                     wait = getattr(exc, "retry_after", None)
                     if wait and attempt < 2:
                         await asyncio.sleep(float(wait) + 1)
                         continue
+                    if _is_network_error(exc) and attempt < 2:
+                        await asyncio.sleep(1 + attempt)
+                        continue
                     failed += 1
-                    logger.warning("Broadcast to %s failed: %s", uid, exc)
+                    other_failed += 1
                     return
 
     for i in range(0, len(user_ids), 200):
         await asyncio.gather(*(_send(uid) for uid in user_ids[i:i + 200]))
+    if blocked_ids:
+        pruned = await asyncio.to_thread(mark_users_blocked, blocked_ids)
+        logger.info(
+            "broadcast: %s blocked user(s) pruned, %s other failure(s)",
+            pruned, other_failed,
+        )
+    elif other_failed:
+        logger.warning("broadcast: %s send failure(s)", other_failed)
     if sent_refs:
         def _save_refs():
             conn = db_connect()
@@ -3963,7 +4173,11 @@ async def _gate_in_background(bot, chat_id, prompt_message_id, batch_index):
             bot, chat_id, prompt_message_id, batch_index=batch_index
         )
     except Exception as exc:
-        logger.warning("ad gate background failed: %s", exc)
+        if _is_blocked_error(exc):
+            if chat_id > 0:
+                await asyncio.to_thread(mark_users_blocked, [chat_id])
+        elif not _is_network_error(exc):
+            logger.warning("ad gate background failed: %s", exc)
     finally:
         _gate_inflight.discard(key)
 
@@ -4482,7 +4696,7 @@ async def cmd_exportusers(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not is_admin(update.message.from_user.id):
         _reply_bg(update.message,"❌ শুধু অ্যাডমিন এই কমান্ড ব্যবহার করতে পারবে।")
         return
-    user_ids = await asyncio.to_thread(get_all_user_ids)
+    user_ids = await asyncio.to_thread(get_all_user_ids, True)
     if not user_ids:
         _reply_bg(update.message,"❌ এখনো কোনো ইউজার নেই — এক্সপোর্ট করার মতো কিছু নেই।")
         return
