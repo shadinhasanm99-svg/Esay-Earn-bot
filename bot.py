@@ -318,24 +318,24 @@ class _RateLimiter:
 # মাত্র ২টা save, confirm+cleanup একবারে ৩টা; বাকিগুলো
 # অপেক্ষা করে — একটাও বাদ যায় না, সব শেষে save হয়।
 # Broadcast অনেক upload pending থাকলে সরে দাঁড়ায়।
-_upload_semaphore = None
-_upload_confirm_semaphore = None
-_upload_pending = 0      # queue + চলমান upload মিলিয়ে
+# Round3 (2026-12-28): semaphore-এ শত শত handler task
+# অপেক্ষা করে event loop ডুবিয়ে দিত, আবার save=2 cap-এ
+# bulk upload ধীরও ছিল (20-30/মিনিট)। এখন একটাই upload
+# worker + হালকা job queue: handler শুধু job রেখে ফেরে,
+# worker একবারে সর্বোচ্চ ১০০টা video এক batch insert-এ
+# (এক commit) save করে — দ্রুত, আবার task সংখ্যাও বাঁধা।
+_upload_queue = None            # asyncio.Queue[dict]
+_upload_worker_task = None
+_upload_jobs_by_unique = {}     # file_unique_id -> queue-তে থাকা job
+_upload_pending = 0             # queue + চলমান batch মিলিয়ে
 _upload_active = 0
 
 
-def _get_upload_semaphore():
-    global _upload_semaphore
-    if _upload_semaphore is None:
-        _upload_semaphore = asyncio.Semaphore(2)
-    return _upload_semaphore
-
-
-def _get_upload_confirm_semaphore():
-    global _upload_confirm_semaphore
-    if _upload_confirm_semaphore is None:
-        _upload_confirm_semaphore = asyncio.Semaphore(2)
-    return _upload_confirm_semaphore
+def _get_upload_queue():
+    global _upload_queue
+    if _upload_queue is None:
+        _upload_queue = asyncio.Queue()
+    return _upload_queue
 
 
 # Round2: জবাব পাঠানো সীমিত — আগে 341টা reply একসাথে
@@ -1566,6 +1566,117 @@ def add_video(file_id, title, file_unique_id=""):
     return result
 
 
+def add_videos_batch(items):
+    """অনেক ভিডিও একবারে save করো — এক insert, এক commit।
+
+    items: [(file_id, title, file_unique_id), ...]
+    Returns [(video_id, title, is_new), ...] একই ক্রমে।
+    আগে প্রতি ভিডিওতে insert+commit+verify = ৩টা Turso
+    round-trip লাগত, save cap ২ থাকায় bulk share মিনিটে
+    ২০-৩০টার বেশি হতো না। এখন পুরো batch-এ ~৪টা
+    round-trip: ১০০ ভিডিওও সেকেন্ডে save হয়। একটাই
+    Turso কানেকশন, duplicate হয় না (WHERE NOT EXISTS +
+    cache যাচাই), commit হারালে missing গুলো একবার retry।
+    থ্রেড থেকে ডাকো।"""
+    global _last_known_video_total
+    results = [None] * len(items)
+    todo = []
+    try:
+        _load_videos_cache_sync()
+    except Exception:
+        pass
+    for i, (file_id, title, unique) in enumerate(items):
+        if unique and unique in _video_unique:
+            vid, vtitle = _video_unique[unique]
+            results[i] = (vid, vtitle, False)
+        elif not unique:
+            vid, vtitle = add_video(file_id, title, unique)
+            results[i] = (vid, vtitle, True)
+        else:
+            todo.append(i)
+    if not todo:
+        return results
+    now = datetime.now().isoformat(timespec="seconds")
+    for _attempt in range(2):
+        if not todo:
+            break
+        selects = []
+        params = []
+        for i in todo:
+            file_id, title, unique = items[i]
+            selects.append(
+                "SELECT ?, ?, 0, ?, ? WHERE NOT EXISTS ("
+                "SELECT 1 FROM videos WHERE file_unique_id = ?)")
+            params += [file_id, title or "", now, unique, unique]
+        conn = db_connect()
+        try:
+            cur = conn.execute(
+                "INSERT INTO videos "
+                "(file_id, title, views, added_at, file_unique_id) "
+                + " UNION ALL ".join(selects)
+                + " RETURNING id, file_unique_id",
+                tuple(params),
+            )
+            inserted = {}
+            for row in cur.fetchall():
+                inserted[row[1]] = row[0]
+            empty_title_ids = [
+                inserted[items[i][2]] for i in todo
+                if items[i][2] in inserted and not items[i][1]]
+            if empty_title_ids:
+                marks = ",".join("?" for _ in empty_title_ids)
+                conn.execute(
+                    "UPDATE videos SET title = 'ভিডিও #' || id "
+                    f"WHERE id IN ({marks}) AND title = ''",
+                    tuple(empty_title_ids))
+            conn.commit()
+            uniques = [items[i][2] for i in todo]
+            marks = ",".join("?" for _ in uniques)
+            found = {}
+            for row in conn.execute(
+                    "SELECT id, title, file_unique_id FROM videos "
+                    f"WHERE file_unique_id IN ({marks})",
+                    tuple(uniques)).fetchall():
+                found[row[2]] = (row[0], row[1])
+        finally:
+            conn.close()
+        missing = []
+        new_rows = []
+        for i in todo:
+            file_id, title, unique = items[i]
+            if unique in found:
+                vid, vtitle = found[unique]
+                is_new = unique in inserted
+                results[i] = (vid, vtitle or title, is_new)
+                if is_new:
+                    new_rows.append((
+                        vid, file_id, vtitle or title, 0, now, unique))
+            else:
+                missing.append(i)
+        if new_rows:
+            if _videos_cache is not None:
+                new_rows.sort(key=lambda r: r[0], reverse=True)
+                _videos_cache[:0] = new_rows
+                _rebuild_video_index()
+            elif _last_known_video_total is not None:
+                _last_known_video_total += len(new_rows)
+        todo = missing
+        if todo:
+            logger.warning(
+                "add_videos_batch: %s commit verify missing, retry",
+                len(todo))
+    if todo:
+        raise RuntimeError(
+            f"add_videos_batch: {len(todo)} video save verify failed")
+    _drop = globals().get("_drop_admin_screen")
+    if _drop:
+        _drop("videos:")
+    drop = globals().get("_drop_admin_text_cache")
+    if drop:
+        drop()
+    return results
+
+
 def find_video_by_unique_id(file_unique_id):
     """একই ভিডিও আগেই জমা আছে কি না দেখো। থাকলে (id, title)।"""
     if not file_unique_id:
@@ -2634,6 +2745,33 @@ def _spawn(coro):
     task.add_done_callback(_done)
     return task
 
+# Round3: download-এর জন্যও একটাই worker queue — আগে
+# প্রতি লিংকে task হয়ে _download_lock-এ অপেক্ষা করত।
+_download_queue = None
+_download_worker_started = False
+
+
+def _enqueue_download(update, context, url):
+    global _download_queue, _download_worker_started
+    if _download_queue is None:
+        _download_queue = asyncio.Queue()
+    _download_queue.put_nowait((update, context, url))
+    if not _download_worker_started:
+        _download_worker_started = True
+        _spawn(_download_worker())
+
+
+async def _download_worker():
+    while True:
+        update, context, url = await _download_queue.get()
+        try:
+            await download_and_send_video(update, context, url)
+        except Exception as exc:
+            logger.warning("download failed: %s", exc)
+        finally:
+            _download_queue.task_done()
+
+
 async def _reply_quiet(message, text, reply_markup=None, parse_mode=None):
     for attempt in range(3):
         try:
@@ -2659,17 +2797,36 @@ async def _reply_quiet(message, text, reply_markup=None, parse_mode=None):
             logger.warning("reply failed: %s", exc)
             return
 
-def _spawn_interactive(coro, name="interactive"):
-    """বাটন/কমান্ডের জবাব: pending হিসেবে গণনা হয়, তাই
-    ডিলিট/broadcast/অ্যালবাম সরে দাঁড়িয়ে এটাকে আগে যেতে দেয়।"""
-    global _interactive_pending
-    _interactive_pending += 1
+# Round3: interactive জবাবের জন্য বাঁধা worker queue।
+# আগে প্রতি tap-এ আলাদা task হতো — ১৮৬টা pending reply
+# task event loop-এ জমে যেত। এখন ১২টা worker queue থেকে
+# কাজ নেয়; task সংখ্যা সবসময় বাঁধা, জবাবের ক্রমও থাকে।
+_interactive_queue = None
+_interactive_workers_started = False
+INTERACTIVE_WORKERS = 12
 
-    async def _run():
-        global _interactive_pending
+
+def _ensure_interactive_workers():
+    global _interactive_queue, _interactive_workers_started
+    if _interactive_queue is None:
+        _interactive_queue = asyncio.Queue()
+    if _interactive_workers_started:
+        return
+    _interactive_workers_started = True
+    for _ in range(INTERACTIVE_WORKERS):
+        _spawn(_interactive_worker())
+
+
+async def _interactive_worker():
+    global _interactive_pending
+    while True:
+        coro, name = await _interactive_queue.get()
         _t0 = time.time()
         try:
             await coro
+        except Exception as exc:
+            if not _is_blocked_error(exc):
+                logger.warning("interactive %s failed: %s", name, exc)
         finally:
             _interactive_pending -= 1
             _dt = time.time() - _t0
@@ -2678,39 +2835,58 @@ def _spawn_interactive(coro, name="interactive"):
                     "slow reply %s: %.1fs pending=%s active=%s",
                     name, _dt, _interactive_pending,
                     _interactive_active)
+            _interactive_queue.task_done()
 
-    return _spawn(_run())
+
+def _spawn_interactive(coro, name="interactive"):
+    """বাটন/কমান্ডের জবাব queue-তে রাখো: pending হিসেবে
+    গণনা হয়, তাই ডিলিট/broadcast/অ্যালবাম সরে দাঁড়িয়ে
+    এটাকে আগে যেতে দেয়।"""
+    global _interactive_pending
+    _ensure_interactive_workers()
+    _interactive_pending += 1
+    _interactive_queue.put_nowait((coro, name))
 
 
 def _reply_bg(message, text, reply_markup=None, parse_mode=None):
     """জবাব পেছনে পাঠাও — handler সাথে সাথে ফেরে, priority সহ।"""
     _spawn_interactive(_reply_quiet(message, text, reply_markup, parse_mode))
 
-async def _confirm_and_delete_upload(bot, message, text, reply_markup=None):
-    """আপলোডের confirmation পাঠিয়ে অ্যাডমিনের পাঠানো ভিডিও
-    মেসেজটা চ্যাট history থেকে মুছে দাও — বাজে ভিডিও চ্যাটে
-    পড়ে থাকবে না। ভিডিওটা বটের লিস্টে জমা থাকবেই।
-    Bulk share-এ ৬৯টা একসাথে চলেছিল বলে এখন একবারে ৩টা;
-    বাকিগুলো queue-তে অপেক্ষা করে, cleanup বাদ যায় না।"""
-    # বাটন/কমান্ডের জবাব আগে যাক (semaphore ধরার আগেই,
-    # নাহলে yield-এর সময় slot আটকে queue বাড়ে)।
-    await _yield_to_interactive(max_wait=1.0)
-    async with _get_upload_confirm_semaphore():
-        await _confirm_and_delete_upload_inner(
-            bot, message, text, reply_markup)
-
-
-async def _confirm_and_delete_upload_inner(bot, message, text, reply_markup=None):
-    try:
-        await bot.send_message(
-            chat_id=message.chat_id, text=text, reply_markup=reply_markup)
-    except Exception as exc:
-        logger.warning("upload confirm send failed: %s", exc)
-    try:
-        await bot.delete_message(
-            chat_id=message.chat_id, message_id=message.message_id)
-    except Exception as exc:
-        logger.warning("upload message delete failed: %s", exc)
+async def _confirm_and_delete_upload(bot, chat_id, message_ids, text,
+                                     reply_markup=None):
+    """Upload confirmation পাঠিয়ে অ্যাডমিনের পাঠানো ভিডিও
+    মেসেজগুলো চ্যাট history থেকে মুছে দাও। Round3: প্রতি
+    ভিডিওতে আলাদা confirm+delete নয় — পুরো batch-এ একটা
+    summary message + একটা bulk delete, তাই save আটকায় না।
+    ভিডিওগুলো বটের লিস্টে জমা থাকবেই।"""
+    if text:
+        try:
+            await bot.send_message(
+                chat_id=chat_id, text=text, reply_markup=reply_markup)
+        except Exception as exc:
+            logger.warning("upload confirm send failed: %s", exc)
+    ids = [int(m) for m in dict.fromkeys(message_ids) if m]
+    if not ids:
+        return
+    delete_many = getattr(bot, "delete_messages", None)
+    for i in range(0, len(ids), 100):
+        chunk = ids[i:i + 100]
+        try:
+            if delete_many is not None and len(chunk) > 1:
+                await delete_many(chat_id=chat_id, message_ids=chunk)
+            else:
+                for mid in chunk:
+                    await bot.delete_message(
+                        chat_id=chat_id, message_id=mid)
+        except Exception as exc:
+            # Bulk fail হলে একটা একটা করে চেষ্টা — cleanup বাদ নয়।
+            logger.warning("upload bulk delete failed: %s", exc)
+            for mid in chunk:
+                try:
+                    await bot.delete_message(
+                        chat_id=chat_id, message_id=mid)
+                except Exception:
+                    pass
 
 
 async def _send_quiet(bot, chat_id, text, reply_markup=None):
@@ -2735,10 +2911,13 @@ async def _send_quiet(bot, chat_id, text, reply_markup=None):
             return
 
 def _background_handler(func):
-    """কমান্ড/আপলোড handler পেছনে চালাও — পরের কমান্ড
-    এইটার Telegram/DB কাজের লাইনে আটকায় না।"""
+    """Handler সরাসরি চালাও। Round3: আগে _spawn করে প্রতি
+    update-এ আলাদা task হতো (শত শত জমে যেত); এখন
+    concurrent_updates(32)-ই সমান্তরাল সীমা — একটা ধীর
+    কমান্ড ৩২টার একটা slot নেয়, বাকিরা চলতে থাকে, আর
+    upload handler তো শুধু queue-তে job রেখেই ফেরে।"""
     async def _wrap(update, context):
-        _spawn(func(update, context))
+        await func(update, context)
     return _wrap
 
 # Admin stats/users লেখা cache: পেছনের থ্রেড প্রতি ১০ সেকেন্ডে
@@ -3145,7 +3324,7 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
     url_match = VIDEO_URL_RE.search(text)
     if url_match:
         # ডাউনলোড পেছনে — ack সাথে সাথে যাবে, handler ফিরবে।
-        _spawn(download_and_send_video(update, context, url_match.group(0)))
+        _enqueue_download(update, context, url_match.group(0))
         return
     _spawn_interactive(_reply_quiet(update.message,
         "📥 ভিডিও ডাউনলোড করতে লিংক পাঠাও — YouTube, TikTok, Facebook "
@@ -3181,12 +3360,12 @@ async def handle_photo(update: Update, context: ContextTypes.DEFAULT_TYPE):
     ):
         return
     track_user(update.effective_user)
-    _spawn(_reply_quiet(
+    _reply_bg(
         update.message,
         "📥 ভিডিও ডাউনলোড করতে লিংক পাঠাও, আর 🎬 ভিডিও দেখতে "
         "\"🎬 ভিডিও দেখুন\" বাটনে চাপ দাও।",
         main_menu(update.effective_user.id),
-    ))
+    )
 
 
 # ---------------- ভিডিও: প্লে করুন, অ্যাড, সব ভিডিও, অটো-রিমুভ ----------------
@@ -3792,11 +3971,28 @@ async def _delete_chat_messages(bot, chat_id, message_ids):
         queue_pending_deletes(chat_id, failed, time.time() + 60)
 
 
+_sweep_running = False
+
+
 async def sweep_pending_deletes(bot, now=None):
     """মেয়াদ পেরোনো চ্যাট কপি মোছো — চ্যাট অনুযায়ী bulk।
     হিসাব আগে মোছা হয় না: delete নিশ্চিত হলেই row সরবে,
     ব্যর্থ হলে ১ মিনিট পিছিয়ে আবার চেষ্টা। ৪৮ ঘণ্টার বেশি
     পুরনো হিসাব Telegram আর মুছতে দেয় না — সেগুলো ফেলে দাও।"""
+    # Round3: একবারে একটাই sweep — আগে ৭৭টা sweep task
+    # একসাথে জমেছিল। চলমান থাকলে পরের ডাক ফিরে যায়,
+    # sweeper loop নিজেই আবার ডাকবে, কিছু হারায় না।
+    global _sweep_running
+    if _sweep_running:
+        return 0
+    _sweep_running = True
+    try:
+        return await _sweep_pending_deletes_inner(bot, now)
+    finally:
+        _sweep_running = False
+
+
+async def _sweep_pending_deletes_inner(bot, now=None):
     if now is None:
         now = time.time()
     due = await asyncio.to_thread(get_due_pending_deletes, now)
@@ -3851,8 +4047,21 @@ async def sweep_pending_deletes(bot, now=None):
     # আর প্রতি চ্যাটে interactive-এর জন্য ৮ সেকেন্ড পর্যন্ত
     # অপেক্ষা — peak-এ হাজার চ্যাট মানেই মিনিটের পর মিনিট।
     _t0 = time.time()
+    # Round3: সব চ্যাটের জন্য আলাদা task নয় — ৩টা worker
+    # লাইন ধরে চ্যাট শেষ করে (bulk delete + rate limiter
+    # আগের মতোই), task সংখ্যা বাঁধা থাকে।
+    _chats = list(by_chat.items())
+    _idx = 0
+
+    async def _sweep_worker():
+        nonlocal _idx
+        while _idx < len(_chats):
+            chat_id, ids = _chats[_idx]
+            _idx += 1
+            await _one_chat(chat_id, ids)
+
     await asyncio.gather(
-        *(_one_chat(c, ids) for c, ids in by_chat.items()),
+        *(_sweep_worker() for _ in range(min(3, len(_chats)))),
         return_exceptions=True,
     )
     if len(due) >= 200 or time.time() - _t0 > 10:
@@ -3943,6 +4152,8 @@ async def _post_init(application):
     # (DB স্লট একটাই, বাকি কাজ cache/download)।
     asyncio.get_running_loop().set_default_executor(
         ThreadPoolExecutor(max_workers=4, thread_name_prefix="bot-db"))
+    _ensure_upload_worker()
+    _ensure_interactive_workers()
     application.bot_data["pending_delete_sweeper"] = asyncio.create_task(
         _pending_delete_sweeper(application.bot)
     )
@@ -3989,12 +4200,16 @@ async def _load_log_loop():
             logger.info(
                 "load: pending_replies=%s active_sends=%s "
                 "bg_tasks=%s sessions=%s play_tokens=%s "
-                "pending_ops=%s track_queue=%s upload_pending=%s",
+                "pending_ops=%s track_queue=%s upload_pending=%s "
+                "upload_queue=%s interactive_queue=%s",
                 _interactive_pending, _interactive_active,
                 len(_bg_reply_tasks),
                 sum(len(v) for v in _watch_sessions.values()),
                 len(_play_tokens), len(_pending_ops),
-                len(_track_queue), _upload_pending)
+                len(_track_queue), _upload_pending,
+                _upload_queue.qsize() if _upload_queue else 0,
+                _interactive_queue.qsize()
+                if _interactive_queue else 0)
         except Exception:
             pass
 
@@ -4747,90 +4962,181 @@ async def handle_video_upload(update: Update, context: ContextTypes.DEFAULT_TYPE
         getattr(message, "forward_origin", None) is not None
         or getattr(message, "forward_date", None) is not None
     )
-    # Bulk share queue: একবারে ২টা save, বাকি অপেক্ষা।
-    # Handler background-এ চলে বলে queue-তে থাকলেও অন্য
-    # কমান্ড/বাটন আটকায় না; প্রতিটা video শেষে save হয়।
-    global _upload_pending, _upload_active
-    _upload_pending += 1
-    try:
-        async with _get_upload_semaphore():
-            _upload_active += 1
-            try:
-                await _save_uploaded_video(
-                    update, context, message, user_id, in_group,
-                    forwarded, file_id, file_unique_id)
-            finally:
-                _upload_active -= 1
-    finally:
-        _upload_pending -= 1
-
-
-async def _save_uploaded_video(update, context, message, user_id,
-                               in_group, forwarded, file_id,
-                               file_unique_id):
-    existing = await asyncio.to_thread(find_video_by_unique_id, file_unique_id)
-    if existing is not None:
-        old_id, old_title = existing
-        if in_group:
-            _reply_bg(message,
-                f"ℹ️ এই ভিডিওটা আগেই লিস্টে আছে: #{old_id} — {old_title}"
-            )
-        else:
-            _spawn(_confirm_and_delete_upload(
-                context.bot, message,
-                "ℹ️ এই ভিডিওটা আগেই লিস্টে আছে, আবার যোগ করা হয়নি।\n\n"
-                f"🔢 নম্বর: #{old_id}\n"
-                f"🎬 নাম: {old_title}",
-                reply_markup=main_menu(user_id),
-            ))
-        return
     if forwarded or in_group:
         # শেয়ার করা ভিডিও: সোর্স গ্রুপের ইনফো বাদ দিয়ে পরিষ্কার নাম।
         title = caption_title(message.caption)
     else:
-        # নিজে সরাসরি আপলোড: আগের মতোই ক্যাপশনটাই নাম।
         title = (message.caption or "").strip()
         if title.startswith("/"):
             title = ""
         title = title[:200]
-    video_id, title = await asyncio.to_thread(add_video, file_id, title, file_unique_id)
-    # সত্যিকারের নতুন ভিডিও — সব ইউজারকে নোটিফিকেশন সাজাও।
-    # ডুপ্লিকেট হলে উপরে আগেই return হয়ে যায়, তাই এখানে
-    # শুধু নতুন ভিডিওই আসে। পরপর অনেক দিলে একটাই যাবে।
-    notify_scheduled = schedule_new_video_notification(context.bot, title)
+    # Round3: handler শুধু হালকা job queue-তে রেখে ফেরে —
+    # update/context ধরে শত শত task অপেক্ষা করে না। একটাই
+    # worker batch করে save করে, তাই bulk share-ও দ্রুত হয়
+    # আবার bot-ও freeze করে না। একটাও বাদ যায় না।
+    _enqueue_upload({
+        "bot": context.bot,
+        "chat_id": message.chat_id,
+        "message_id": message.message_id,
+        "user_id": user_id,
+        "in_group": in_group,
+        "forwarded": forwarded,
+        "file_id": file_id,
+        "file_unique_id": file_unique_id,
+        "title": title,
+        "extras": [],
+    })
+
+
+def _enqueue_upload(job):
+    """Upload job queue-তে রাখো; একই ভিডিও queue-তে থাকলে
+    duplicate job নয় — cleanup-এর জন্য extra হিসেবে যোগ হয়।"""
+    global _upload_pending
+    unique = job["file_unique_id"]
+    if unique and unique in _upload_jobs_by_unique:
+        _upload_jobs_by_unique[unique]["extras"].append(job)
+        _upload_pending += 1
+        return
+    if unique:
+        _upload_jobs_by_unique[unique] = job
+    _upload_pending += 1
+    _get_upload_queue().put_nowait(job)
+    _ensure_upload_worker()
+
+
+def _ensure_upload_worker():
+    global _upload_worker_task
+    if _upload_worker_task is None or _upload_worker_task.done():
+        _upload_worker_task = asyncio.ensure_future(_upload_worker())
+
+
+async def _upload_worker():
+    """একটাই upload worker: queue থেকে batch তুলে একবারে
+    save + এক summary confirm + bulk cleanup।"""
+    global _upload_pending, _upload_active
+    queue = _get_upload_queue()
+    while True:
+        first = await queue.get()
+        batch = [first]
+        # Bulk share একসাথে আসে — ছোট্ট grace দিয়ে batch ভরো,
+        # একটা মাত্র upload হলে দেরি মাত্র ০.২ সেকেন্ড।
+        await asyncio.sleep(0.2)
+        while len(batch) < 100:
+            try:
+                batch.append(queue.get_nowait())
+            except asyncio.QueueEmpty:
+                break
+        _upload_active += len(batch)
+        try:
+            await _save_upload_batch(batch)
+        except Exception as exc:
+            logger.warning("upload batch failed: %s", exc)
+            # Save ব্যর্থ হলে original মুছো না — অ্যাডমিন আবার
+            # share দিতে পারবে; জানিয়ে দাও।
+            by_chat = {}
+            for job in batch:
+                by_chat.setdefault(job["chat_id"], job)
+            for job in by_chat.values():
+                try:
+                    await job["bot"].send_message(
+                        chat_id=job["chat_id"],
+                        text="❌ ভিডিও আপলোড হয়নি — আবার share দাও।")
+                except Exception:
+                    pass
+        finally:
+            done = 0
+            for job in batch:
+                done += 1 + len(job["extras"])
+                unique = job["file_unique_id"]
+                if _upload_jobs_by_unique.get(unique) is job:
+                    del _upload_jobs_by_unique[unique]
+                queue.task_done()
+            _upload_active -= len(batch)
+            _upload_pending -= done
+            logger.info(
+                "upload batch done: %s job(s), queue=%s pending=%s",
+                len(batch), queue.qsize(), _upload_pending)
+
+
+async def _save_upload_batch(batch):
+    items = [(j["file_id"], j["title"], j["file_unique_id"])
+             for j in batch]
+    results = await asyncio.to_thread(add_videos_batch, items)
+    # নতুন ভিডিওর notification সাজাও (debounce — একটাই যাবে)।
+    notify_scheduled = False
+    for job, (video_id, title, is_new) in zip(batch, results):
+        if is_new and schedule_new_video_notification(
+                job["bot"], title):
+            notify_scheduled = True
     notify_note = (
         "\n🔔 ১ মিনিট পর সব ইউজারকে নতুন ভিডিওর নোটিফিকেশন যাবে"
         " (একসাথে অনেক দিলে একটাই যাবে)।"
         if notify_scheduled else ""
     )
-    if in_group:
-        _reply_bg(message,
-            f"✅ ভিডিও অটো আপলোড হয়ে গেছে: #{video_id} — {title}"
-            + notify_note
-        )
-    elif forwarded:
-        _spawn(_confirm_and_delete_upload(
-            context.bot, message,
-            f"✅ অটো আপলোড হয়ে গেছে!\n\n"
-            f"🔢 নম্বর: #{video_id}\n"
-            f"🎬 নাম: {title}\n\n"
-            "এখন সবাই \"🎬 ভিডিও দেখুন\" → ▶️ প্লে করুন চাপ দিয়ে এটা দেখতে পারবে।\n"
-            "নাম বদলাতে বা ডিলিট করতে ⚙️ অ্যাডমিন প্যানেল → 🎬 ভিডিও ম্যানেজ।"
-            + notify_note,
-            reply_markup=main_menu(user_id),
-        ))
-    else:
-        _spawn(_confirm_and_delete_upload(
-            context.bot, message,
-            f"✅ ভিডিও জমা হয়েছে!\n\n"
-            f"🔢 নম্বর: #{video_id}\n"
-            f"🎬 নাম: {title}\n\n"
-            "এখন সবাই \"🎬 ভিডিও দেখুন\" → ▶️ প্লে করুন চাপ দিয়ে এটা দেখতে পারবে।\n"
-            "নাম বদলাতে বা ডিলিট করতে ⚙️ অ্যাডমিন প্যানেল → 🎬 ভিডিও ম্যানেজ।"
-            + notify_note,
-            reply_markup=main_menu(user_id),
-        ))
-
+    # Chat অনুযায়ী এক summary + bulk cleanup।
+    by_chat = {}
+    for job, result in zip(batch, results):
+        by_chat.setdefault(job["chat_id"], []).append((job, result))
+        for extra in job["extras"]:
+            by_chat.setdefault(extra["chat_id"], []).append(
+                (extra, (result[0], result[1], False)))
+    for chat_id, entries in by_chat.items():
+        bot = entries[0][0]["bot"]
+        message_ids = [job["message_id"] for job, _r in entries]
+        new_entries = [(j, r) for j, r in entries if r[2]]
+        dup_entries = [(j, r) for j, r in entries if not r[2]]
+        in_group = entries[0][0]["in_group"]
+        if len(entries) == 1 and not in_group:
+            job, (video_id, title, is_new) = entries[0]
+            if not is_new:
+                text = (
+                    "ℹ️ এই ভিডিওটা আগেই লিস্টে আছে, আবার যোগ করা হয়নি।\n\n"
+                    f"🔢 নম্বর: #{video_id}\n🎬 নাম: {title}")
+            elif job["forwarded"]:
+                text = (
+                    f"✅ অটো আপলোড হয়ে গেছে!\n\n"
+                    f"🔢 নম্বর: #{video_id}\n🎬 নাম: {title}\n\n"
+                    "এখন সবাই \"🎬 ভিডিও দেখুন\" → ▶️ প্লে করুন চাপ দিয়ে "
+                    "এটা দেখতে পারবে।\n"
+                    "নাম বদলাতে বা ডিলিট করতে ⚙️ অ্যাডমিন প্যানেল → "
+                    "🎬 ভিডিও ম্যানেজ।" + notify_note)
+            else:
+                text = (
+                    f"✅ ভিডিও জমা হয়েছে!\n\n"
+                    f"🔢 নম্বর: #{video_id}\n🎬 নাম: {title}\n\n"
+                    "এখন সবাই \"🎬 ভিডিও দেখুন\" → ▶️ প্লে করুন চাপ দিয়ে "
+                    "এটা দেখতে পারবে।\n"
+                    "নাম বদলাতে বা ডিলিট করতে ⚙️ অ্যাডমিন প্যানেল → "
+                    "🎬 ভিডিও ম্যানেজ।" + notify_note)
+            await _confirm_and_delete_upload(
+                bot, chat_id, message_ids, text,
+                reply_markup=main_menu(job["user_id"]))
+            continue
+        lines = []
+        if new_entries:
+            ids = [r[0] for _j, r in new_entries]
+            if len(ids) == 1:
+                lines.append(
+                    f"✅ ভিডিও অটো আপলোড হয়ে গেছে: "
+                    f"#{ids[0]} — {new_entries[0][1][1]}")
+            else:
+                lines.append(
+                    f"✅ {len(ids)}টা ভিডিও অটো আপলোড হয়ে গেছে "
+                    f"(#{min(ids)}–#{max(ids)})")
+        if dup_entries:
+            lines.append(
+                f"ℹ️ {len(dup_entries)}টা আগেই লিস্টে ছিল, "
+                "আবার যোগ করা হয়নি।")
+        text = "\n".join(lines) + (notify_note if new_entries else "")
+        if in_group:
+            try:
+                await bot.send_message(chat_id=chat_id, text=text)
+            except Exception as exc:
+                logger.warning("upload group confirm failed: %s", exc)
+        else:
+            await _confirm_and_delete_upload(
+                bot, chat_id, message_ids, text,
+                reply_markup=main_menu(entries[0][0]["user_id"]))
 
 # ---------------- অ্যাডমিন প্যানেল ----------------
 
@@ -5410,11 +5716,19 @@ async def delete_last_broadcast(bot):
         failed_refs.extend((chat_id, mid) for mid in bad)
 
     chats = list(by_chat.items())
-    for i in range(0, len(chats), 50):
-        await asyncio.gather(
-            *(_del_chat(c, ids) for c, ids in chats[i:i + 50]),
-            return_exceptions=True,
-        )
+    _idx = 0
+
+    async def _del_worker():
+        nonlocal _idx
+        while _idx < len(chats):
+            chat_id, ids = chats[_idx]
+            _idx += 1
+            await _del_chat(chat_id, ids)
+
+    await asyncio.gather(
+        *(_del_worker() for _ in range(min(3, len(chats)))),
+        return_exceptions=True,
+    )
 
     def _clear():
         # শুধু যেগুলো সত্যিই মোছা হয়েছে সেগুলোর হিসাব সরাও;
@@ -5688,7 +6002,7 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     # এরপরের সবকিছু শুধু অ্যাডমিনের জন্য।
     if not is_admin(query.from_user.id):
-        asyncio.create_task(_answer_query_quiet(
+        _spawn_interactive(_answer_query_quiet(
             query, "❌ শুধু অ্যাডমিনের জন্য।"))
         return
 
