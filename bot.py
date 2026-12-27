@@ -275,7 +275,7 @@ def _get_broadcast_semaphore():
         # পেত না। এখন ১৫টা সমান্তরাল, কিন্তু নিচের rate
         # limiter মোট গতি ~২৪/সেকেন্ডে বেঁধে রাখে (Telegram
         # সীমা ~৩০/সেকেন্ড) — বাটনের জবাবের জন্য জায়গা থাকে।
-        _broadcast_semaphore = asyncio.Semaphore(10)
+        _broadcast_semaphore = asyncio.Semaphore(5)  # round2: pool-এ জবাবের জায়গা রাখতে ৫
     return _broadcast_semaphore
 
 
@@ -334,21 +334,33 @@ def _get_upload_semaphore():
 def _get_upload_confirm_semaphore():
     global _upload_confirm_semaphore
     if _upload_confirm_semaphore is None:
-        _upload_confirm_semaphore = asyncio.Semaphore(3)
+        _upload_confirm_semaphore = asyncio.Semaphore(2)
     return _upload_confirm_semaphore
 
 
-async def _wait_for_uploads_to_drain(max_wait=60.0):
-    # Broadcast chunk শুরুর আগে: অনেক share pending থাকলে
-    # upload শেষ হতে দাও, যাতে দুটো একসাথে pool না ভরে।
-    # সর্বোচ্চ max_wait পর broadcast নিজেই এগোয় (অনাহার নয়)।
-    waited = 0.0
-    while _upload_pending > 8 and waited < max_wait:
+# Round2: জবাব পাঠানো সীমিত — আগে 341টা reply একসাথে
+# Telegram pool (40) দখল করে pool timeout+retry ঝড় তুলত।
+# এখন একবারে ১৬টা send, বাকি queue-তে (pool-এর বাইরে)।
+_reply_send_semaphore = None
+
+
+def _get_reply_send_semaphore():
+    global _reply_send_semaphore
+    if _reply_send_semaphore is None:
+        _reply_send_semaphore = asyncio.Semaphore(16)
+    return _reply_send_semaphore
+
+
+async def _wait_for_uploads_to_drain():
+    # Round2: upload pending থাকলে broadcast পুরোপুরি থামে।
+    # আগের 60s cap-এ broadcast মাঝপথে ঢুকে 92 upload-এর
+    # সাথে pool নিয়ে লড়ে FREEZE 35s করেছিল। Upload শেষ
+    # হলেই broadcast নিজে resume হয় — খবর হারায় না।
+    while _upload_pending > 0:
         await asyncio.sleep(0.5)
-        waited += 0.5
 
 
-_broadcast_rate_limiter = _RateLimiter(14)  # album+জবাব+delete মিলিয়ে Telegram ~30/s সীমার ভেতরে
+_broadcast_rate_limiter = _RateLimiter(10)  # album+জবাব+delete মিলিয়ে Telegram ~30/s সীমার ভেতরে
 _delete_rate_limiter = _RateLimiter(8)  # delete API call/সেকেন্ড; জবাবের জায়গা থাকে
 _panel_inflight = set()  # একই চ্যাটে প্যানেল পাঠানো চললে duplicate চাপ বাদ
 
@@ -1475,27 +1487,61 @@ def add_video(file_id, title, file_unique_id=""):
     Returns (video_id, title)।
     """
     global _last_known_video_total
+    # Round2 idempotent save: commit fail হলে (Turso Hrana
+    # হারালে) আগের code চুপচাপ সফল ভাবত — ভিডিও হারাতে
+    # পারত। এখন file_unique_id দিয়ে যাচাই করে একবার
+    # আবার চেষ্টা; WHERE NOT EXISTS থাকায় duplicate হয় না।
+    video_id = None
+    for _attempt in range(2):
+        conn = db_connect()
+        try:
+            cur = conn.execute(
+                "INSERT INTO videos "
+                "(file_id, title, views, added_at, file_unique_id) "
+                "SELECT ?, ?, 0, ?, ? WHERE NOT EXISTS ("
+                "SELECT 1 FROM videos WHERE file_unique_id = ? "
+                "AND ? <> '') RETURNING id",
+                (
+                    file_id,
+                    title or "",
+                    datetime.now().isoformat(timespec="seconds"),
+                    file_unique_id or "",
+                    file_unique_id or "",
+                    file_unique_id or "",
+                ),
+            )
+            row = cur.fetchone()
+            if row:
+                video_id = row[0]
+                if not title:
+                    title = f"ভিডিও #{video_id}"
+                    conn.execute(
+                        "UPDATE videos SET title = ? WHERE id = ?",
+                        (title, video_id),
+                    )
+            conn.commit()
+            if file_unique_id:
+                # commit চুপচাপ fail হলেও RETURNING id থাকে —
+                # DB-তে সত্যিই আছে কিনা যাচাই করো।
+                # আগেই ছিল (duplicate) অথবা commit হারিয়েছে —
+                # DB থেকে আসল অবস্থা দেখো।
+                chk = conn.execute(
+                    "SELECT id, title FROM videos "
+                    "WHERE file_unique_id = ?",
+                    (file_unique_id,),
+                ).fetchone()
+                if chk:
+                    video_id, title = chk[0], chk[1] or title
+                else:
+                    video_id = None  # commit হারিয়েছে — retry
+            if video_id is not None:
+                break
+            logger.warning(
+                "add_video commit verify failed, retrying once")
+        finally:
+            conn.close()
     conn = db_connect()
     try:
-        cur = conn.execute(
-            "INSERT INTO videos "
-            "(file_id, title, views, added_at, file_unique_id) "
-            "VALUES (?, ?, 0, ?, ?) RETURNING id",
-            (
-                file_id,
-                title or "",
-                datetime.now().isoformat(timespec="seconds"),
-                file_unique_id or "",
-            ),
-        )
-        row = cur.fetchone()
-        video_id = row[0] if row else getattr(cur, "lastrowid", 0)
-        if not title:
-            title = f"ভিডিও #{video_id}"
-            conn.execute(
-                "UPDATE videos SET title = ? WHERE id = ?", (title, video_id)
-            )
-        conn.commit()
         _drop = globals().get("_drop_admin_screen")
         if _drop:
             _drop("videos:")
@@ -1504,7 +1550,8 @@ def add_video(file_id, title, file_unique_id=""):
         conn.close()
     # Cache/index হালনাগাদ DB স্লট ছাড়ার পরে — index rebuild
     # O(ভিডিও সংখ্যা), স্লট ধরে রাখলে অন্য DB কাজ আটকায়।
-    if _videos_cache is not None:
+    if _videos_cache is not None and not (
+            file_unique_id and file_unique_id in _video_unique):
         _videos_cache.insert(0, (
             result[0], file_id, result[1], 0,
             datetime.now().isoformat(timespec="seconds"),
@@ -2590,8 +2637,9 @@ def _spawn(coro):
 async def _reply_quiet(message, text, reply_markup=None, parse_mode=None):
     for attempt in range(3):
         try:
-            await message.reply_text(
-                text, reply_markup=reply_markup, parse_mode=parse_mode)
+            async with _get_reply_send_semaphore():
+                await message.reply_text(
+                    text, reply_markup=reply_markup, parse_mode=parse_mode)
             return
         except Exception as exc:
             if _is_blocked_error(exc):
@@ -2644,9 +2692,10 @@ async def _confirm_and_delete_upload(bot, message, text, reply_markup=None):
     পড়ে থাকবে না। ভিডিওটা বটের লিস্টে জমা থাকবেই।
     Bulk share-এ ৬৯টা একসাথে চলেছিল বলে এখন একবারে ৩টা;
     বাকিগুলো queue-তে অপেক্ষা করে, cleanup বাদ যায় না।"""
+    # বাটন/কমান্ডের জবাব আগে যাক (semaphore ধরার আগেই,
+    # নাহলে yield-এর সময় slot আটকে queue বাড়ে)।
+    await _yield_to_interactive(max_wait=1.0)
     async with _get_upload_confirm_semaphore():
-        # বাটন/কমান্ডের জবাব আগে যাক।
-        await _yield_to_interactive(max_wait=1.0)
         await _confirm_and_delete_upload_inner(
             bot, message, text, reply_markup)
 
@@ -5244,6 +5293,8 @@ async def do_broadcast(bot, text):
     async def _send(uid):
         nonlocal sent, failed, other_failed
         for attempt in range(3):
+            # মাঝপথে bulk share এলে broadcast থামে, upload আগে।
+            await _wait_for_uploads_to_drain()
             await _broadcast_rate_limiter.acquire()
             try:
                 async with sem:
@@ -5276,7 +5327,7 @@ async def do_broadcast(bot, text):
                 )
             return
 
-    for i in range(0, len(user_ids), 100):
+    for i in range(0, len(user_ids), 20):
         # প্রতি ইউজারে নয়, chunk-এ একবার ছোট্ট বিরতি:
         # বাটনের জবাব বাকি থাকলে সেটা আগে যাক।
         # অনেক bulk upload pending থাকলে broadcast সরে
@@ -5284,7 +5335,7 @@ async def do_broadcast(bot, text):
         await _wait_for_uploads_to_drain()
         await _yield_to_interactive(max_wait=0.5)
         await asyncio.gather(
-            *(_send(uid) for uid in user_ids[i:i + 100]))
+            *(_send(uid) for uid in user_ids[i:i + 20]))
     logger.info(
         "broadcast done: sent %s, failed %s, %.0fs",
         sent, failed, time.time() - started,
@@ -6376,16 +6427,16 @@ def main():
                 _sock_opts.append(
                     (socket.IPPROTO_TCP, getattr(socket, _opt), _val))
         builder = builder.request(HTTPXRequest(
-            connection_pool_size=40,  # album/broadcast/delete মিলিয়ে 32 ভরে গেলে panel-এর জবাব pool_timeout-এ মরে যেত
+            connection_pool_size=64,  # round2: bounded send (reply16+broadcast5+confirm2+delete6+album3) এর উপরে জায়গা; album/broadcast/delete মিলিয়ে 32 ভরে গেলে panel-এর জবাব pool_timeout-এ মরে যেত
             read_timeout=20,
             write_timeout=40,
             media_write_timeout=40,
             connect_timeout=5,
-            pool_timeout=5,
+            pool_timeout=10,
             socket_options=_sock_opts,
             httpx_kwargs={"limits": httpx.Limits(
-                max_connections=40,
-                max_keepalive_connections=20,
+                max_connections=64,
+                max_keepalive_connections=32,
                 keepalive_expiry=30.0,
             )},
         )).get_updates_request(HTTPXRequest(
@@ -6395,7 +6446,7 @@ def main():
             read_timeout=30,
             write_timeout=10,
             connect_timeout=5,
-            pool_timeout=5,
+            pool_timeout=10,
             socket_options=_sock_opts,
             httpx_kwargs={"limits": httpx.Limits(
                 max_connections=2,
@@ -6406,7 +6457,7 @@ def main():
     else:
         builder = (
             builder
-            .connection_pool_size(40)
+            .connection_pool_size(64)
             .read_timeout(20)
             .write_timeout(40)
             .connect_timeout(5)
