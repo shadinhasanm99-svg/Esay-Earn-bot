@@ -361,7 +361,7 @@ async def _wait_for_uploads_to_drain():
 
 
 _broadcast_rate_limiter = _RateLimiter(10)  # album+জবাব+delete মিলিয়ে Telegram ~30/s সীমার ভেতরে
-_delete_rate_limiter = _RateLimiter(8)  # delete API call/সেকেন্ড; জবাবের জায়গা থাকে
+_delete_rate_limiter = _RateLimiter(12)  # delete API call/সেকেন্ড; জবাবের জায়গা থাকে
 _panel_inflight = set()  # একই চ্যাটে প্যানেল পাঠানো চললে duplicate চাপ বাদ
 
 
@@ -2860,11 +2860,21 @@ async def _confirm_and_delete_upload(bot, chat_id, message_ids, text,
     summary message + একটা bulk delete, তাই save আটকায় না।
     ভিডিওগুলো বটের লিস্টে জমা থাকবেই।"""
     if text:
-        try:
-            await bot.send_message(
-                chat_id=chat_id, text=text, reply_markup=reply_markup)
-        except Exception as exc:
-            logger.warning("upload confirm send failed: %s", exc)
+        sent = False
+        for attempt in range(3):
+            try:
+                await bot.send_message(
+                    chat_id=chat_id, text=text, reply_markup=reply_markup)
+                sent = True
+                break
+            except Exception as exc:
+                logger.warning(
+                    "upload confirm send failed attempt=%s chat=%s: %s",
+                    attempt + 1, chat_id, exc)
+                await asyncio.sleep(1 + attempt)
+        logger.info(
+            "upload confirm %s: chat=%s messages=%s",
+            "sent" if sent else "FAILED", chat_id, len(message_ids))
     ids = [int(m) for m in dict.fromkeys(message_ids) if m]
     if not ids:
         return
@@ -3982,14 +3992,25 @@ async def sweep_pending_deletes(bot, now=None):
     # Round3: একবারে একটাই sweep — আগে ৭৭টা sweep task
     # একসাথে জমেছিল। চলমান থাকলে পরের ডাক ফিরে যায়,
     # sweeper loop নিজেই আবার ডাকবে, কিছু হারায় না।
-    global _sweep_running
+    global _sweep_running, _next_pending_due_known
     if _sweep_running:
+        logger.warning("pending_deletes sweep skipped: already running")
         return 0
     _sweep_running = True
     try:
-        return await _sweep_pending_deletes_inner(bot, now)
+        return await asyncio.wait_for(
+            _sweep_pending_deletes_inner(bot, now), timeout=180)
+    except asyncio.TimeoutError:
+        # একটা sweep ঝুলে থাকলে sweeper চিরদিন থামবে না:
+        # claim ছেড়ে দাও, পরের চক্র আবার চেষ্টা করবে।
+        logger.warning("pending_deletes sweep TIMEOUT 180s, claims reset")
+        _delete_claimed.clear()
+        return 0
     finally:
         _sweep_running = False
+        # Due-cache বিশ্বাস করে বসে থাকা যাবে না (round4 stall):
+        # প্রতি sweep-এর পর পরেরটা DB থেকে তাজা due পড়বে।
+        _next_pending_due_known = False
 
 
 async def _sweep_pending_deletes_inner(bot, now=None):
@@ -4064,11 +4085,10 @@ async def _sweep_pending_deletes_inner(bot, now=None):
         *(_sweep_worker() for _ in range(min(3, len(_chats)))),
         return_exceptions=True,
     )
-    if len(due) >= 200 or time.time() - _t0 > 10:
-        logger.info(
-            "pending_deletes drain: due=%s done=%s chats=%s %.1fs",
-            len(due), done, len(by_chat), time.time() - _t0,
-        )
+    logger.info(
+        "pending_deletes drain: due=%s done=%s chats=%s %.1fs",
+        len(due), done, len(by_chat), time.time() - _t0,
+    )
     try:
         await asyncio.to_thread(flush_pending_views)
     except Exception:
@@ -4082,6 +4102,7 @@ async def _pending_delete_sweeper(bot):
     while True:
         done = 0
         try:
+            _ensure_upload_worker()
             done = await sweep_pending_deletes(bot)
         except asyncio.CancelledError:
             raise
@@ -4102,43 +4123,92 @@ async def _pending_delete_sweeper(bot):
             await asyncio.sleep(PENDING_DELETE_SWEEP_SECONDS)
 
 
-_delayed_delete_buckets = {}  # (chat_id, delete_at সেকেন্ড) -> [ids, task]
+_delayed_delete_buckets = {}  # key -> [chat_id, ids, delete_at, callback]
+_delayed_delete_task = None
+_delayed_delete_wake = None
 
 
-async def _delete_after_delay(bot, chat_id, key, delay):
-    try:
-        await asyncio.sleep(max(0, delay))
-        bucket = _delayed_delete_buckets.pop(key, None)
-        if bucket:
-            await _delete_chat_messages(bot, chat_id, bucket[0])
-    except asyncio.CancelledError:
-        raise
-    except Exception as exc:
-        logger.warning("delayed delete failed: %s", exc)
+async def _delayed_delete_scheduler(bot):
+    """একটাই scheduler task সব delayed delete চালায় (round4)।
+    আগে প্রতি bucket/session-এ আলাদা sleep task জমত
+    (270-344টা), event loop ভারী হতো। হিসাব DB-তেও থাকে,
+    restart হলে sweeper মুছবে — scheduler শুধু সময়মতো চালায়।"""
+    global _delayed_delete_task
+    while True:
+        if not _delayed_delete_buckets:
+            _delayed_delete_wake.clear()
+            await _delayed_delete_wake.wait()
+            continue
+        now = time.time()
+        due_keys = [k for k, v in _delayed_delete_buckets.items()
+                    if v[2] <= now]
+        if not due_keys:
+            wait = min(v[2] for v in _delayed_delete_buckets.values()) - now
+            _delayed_delete_wake.clear()
+            try:
+                await asyncio.wait_for(
+                    _delayed_delete_wake.wait(), timeout=max(0.1, wait))
+            except asyncio.TimeoutError:
+                pass
+            continue
+        due_buckets = [
+            _delayed_delete_buckets.pop(key)
+            for key in due_keys if key in _delayed_delete_buckets]
+        _idx = 0
+
+        async def _sched_worker():
+            nonlocal _idx
+            while _idx < len(due_buckets):
+                chat_id, ids, _at, callback = due_buckets[_idx]
+                _idx += 1
+                try:
+                    if callback is not None:
+                        await callback()
+                    elif ids:
+                        await _delete_chat_messages(bot, chat_id, ids)
+                except Exception as exc:
+                    logger.warning("delayed delete failed: %s", exc)
+
+        await asyncio.gather(
+            *(_sched_worker()
+              for _ in range(min(3, len(due_buckets)))),
+            return_exceptions=True)
 
 
-def _schedule_delayed_delete(bot, chat_id, message_ids, delete_at):
-    """একই চ্যাট+মেয়াদের সব কপির জন্য একটাই টাইমার (আগে
-    header/প্রতি অ্যালবাম/বাটনে আলাদা task হতো)।"""
+def _ensure_delayed_delete_scheduler(bot):
+    global _delayed_delete_task, _delayed_delete_wake
+    if _delayed_delete_wake is None:
+        _delayed_delete_wake = asyncio.Event()
+    if _delayed_delete_task is None or _delayed_delete_task.done():
+        _delayed_delete_task = asyncio.create_task(
+            _delayed_delete_scheduler(bot))
+    _delayed_delete_wake.set()
+
+
+def _schedule_delayed_delete(bot, chat_id, message_ids, delete_at,
+                             callback=None, key=None):
+    """Delayed delete scheduler-এ রাখো; একই key-তে ids মেশে।"""
     ids = [int(m) for m in dict.fromkeys(message_ids) if m]
-    if not ids:
+    if not ids and callback is None:
         return
     try:
         asyncio.get_running_loop()
     except RuntimeError:
         return
-    key = (chat_id, int(delete_at))
+    if key is None:
+        key = (chat_id, int(delete_at))
     bucket = _delayed_delete_buckets.get(key)
     if bucket is not None:
         for mid in ids:
-            if mid not in bucket[0]:
-                bucket[0].append(mid)
-        return
-    bucket = [list(ids), None]
-    _delayed_delete_buckets[key] = bucket
-    bucket[1] = asyncio.create_task(
-        _delete_after_delay(bot, chat_id, key, delete_at - time.time())
-    )
+            if mid not in bucket[1]:
+                bucket[1].append(mid)
+        if callback is not None:
+            bucket[3] = callback
+        bucket[2] = min(bucket[2], float(delete_at))
+    else:
+        _delayed_delete_buckets[key] = [
+            chat_id, list(ids), float(delete_at), callback]
+    _ensure_delayed_delete_scheduler(bot)
 
 
 async def _post_init(application):
@@ -4508,6 +4578,7 @@ async def _run_video_watch_session(
 ):
     message_ids = []
     completed_normally = False
+    deferred_expiry = False
     # কপিগুলো কখন মুছবে — হিসাবটা ডেটাবেসে লেখা থাকে বলে এই
     # সেশন/বট restart হয়ে গেলেও sweeper ঠিক সময়ে মুছে দেবে।
     delete_at = (
@@ -4574,8 +4645,37 @@ async def _run_video_watch_session(
         # ডেটাবেসে থাকা আপলোড করা ভিডিও একটাও মোছা হবে না।
         # এই ঘুমটা ভেঙে গেলেও (restart) pending_deletes-এর
         # হিসাব থেকে sweeper মুছে দেবে।
-        if get_auto_remove_seconds() > 0:
-            await asyncio.sleep(get_auto_remove_seconds())
+        # Round4: session task ৫ মিনিট ঘুমিয়ে থাকে না (140-173টা
+        # session task জমত)। মেয়াদ শেষের delete+home একটাই
+        # scheduler চালাবে; হিসাব DB-তেও আছে, restart হলেও
+        # sweeper মুছবে।
+        async def _expire_session():
+            sessions = _watch_sessions.get(chat_id) or {}
+            sessions.pop(token, None)
+            if not sessions:
+                _watch_sessions.pop(chat_id, None)
+            await _delete_chat_messages(bot, chat_id, list(message_ids))
+            if chat_id > 0 and not _watch_sessions.get(chat_id) \
+                    and time.time() - _last_home_at.get(chat_id, 0) > 120:
+                _last_home_at[chat_id] = time.time()
+                if _watch_buttons_messages.get(chat_id) in message_ids:
+                    _watch_buttons_messages.pop(chat_id, None)
+                try:
+                    await bot.send_message(
+                        chat_id=chat_id,
+                        text=(
+                            "🏠 হোমে ফিরে এসেছো — আবার ভিডিও "
+                            "দেখতে 🎬 ভিডিও দেখুন চাপ দাও।"
+                        ),
+                        reply_markup=main_menu(chat_id),
+                    )
+                except Exception as exc:
+                    logger.warning("home message send failed: %s", exc)
+
+        _schedule_delayed_delete(
+            bot, chat_id, [], delete_at,
+            callback=_expire_session, key=("watch", chat_id, token))
+        deferred_expiry = True
         completed_normally = True
     except asyncio.CancelledError:
         # বাতিল হলেও কপি এখনই মোছা হবে না — প্রতিটা ব্যাচ
@@ -4604,11 +4704,15 @@ async def _run_video_watch_session(
             pass
         await asyncio.sleep(min(10, get_auto_remove_seconds()))
     finally:
-        sessions = _watch_sessions.get(chat_id) or {}
-        sessions.pop(token, None)
-        if not sessions:
-            _watch_sessions.pop(chat_id, None)
-        if completed_normally:
+        if deferred_expiry:
+            # মেয়াদ scheduler চালাবে; session তালিকায় থাকল।
+            pass
+        elif True:
+            sessions = _watch_sessions.get(chat_id) or {}
+            sessions.pop(token, None)
+            if not sessions:
+                _watch_sessions.pop(chat_id, None)
+        if completed_normally and not deferred_expiry:
             # শুধু এই ব্যাচের কপিই মোছো, নিজের মেয়াদ শেষে।
             await _delete_chat_messages(bot, chat_id, message_ids)
             # হোম মেসেজ শুধু তখনই, যখন আর কোনো ব্যাচ চলছে না —
@@ -4996,17 +5100,31 @@ def _enqueue_upload(job):
     if unique and unique in _upload_jobs_by_unique:
         _upload_jobs_by_unique[unique]["extras"].append(job)
         _upload_pending += 1
+        logger.info(
+            "upload enqueue duplicate-in-queue: chat=%s pending=%s",
+            job["chat_id"], _upload_pending)
         return
     if unique:
         _upload_jobs_by_unique[unique] = job
     _upload_pending += 1
     _get_upload_queue().put_nowait(job)
+    if _upload_pending == 1 or _upload_pending % 20 == 0:
+        logger.info(
+            "upload enqueue: chat=%s queue=%s pending=%s",
+            job["chat_id"], _get_upload_queue().qsize(),
+            _upload_pending)
     _ensure_upload_worker()
 
 
 def _ensure_upload_worker():
     global _upload_worker_task
     if _upload_worker_task is None or _upload_worker_task.done():
+        if _upload_worker_task is not None:
+            exc = None
+            if not _upload_worker_task.cancelled():
+                exc = _upload_worker_task.exception()
+            logger.warning(
+                "upload worker restarted (previous done, exc=%s)", exc)
         _upload_worker_task = asyncio.ensure_future(_upload_worker())
 
 
@@ -5027,6 +5145,9 @@ async def _upload_worker():
             except asyncio.QueueEmpty:
                 break
         _upload_active += len(batch)
+        logger.info(
+            "upload batch start: %s job(s) queue=%s pending=%s",
+            len(batch), queue.qsize(), _upload_pending)
         try:
             await _save_upload_batch(batch)
         except Exception as exc:
@@ -5062,12 +5183,21 @@ async def _save_upload_batch(batch):
     items = [(j["file_id"], j["title"], j["file_unique_id"])
              for j in batch]
     results = await asyncio.to_thread(add_videos_batch, items)
+    saved_new = sum(1 for _vid, _t, is_new in results if is_new)
+    logger.info(
+        "upload batch saved: jobs=%s new=%s duplicate=%s",
+        len(batch), saved_new, len(batch) - saved_new)
     # নতুন ভিডিওর notification সাজাও (debounce — একটাই যাবে)।
+    # Count শুধু সত্যি নতুন save হওয়া ভিডিওর — duplicate নয়।
     notify_scheduled = False
     for job, (video_id, title, is_new) in zip(batch, results):
         if is_new and schedule_new_video_notification(
                 job["bot"], title):
             notify_scheduled = True
+    if saved_new:
+        logger.info(
+            "upload notification scheduled: new=%s pending_titles=%s",
+            saved_new, len(_pending_new_video_titles))
     notify_note = (
         "\n🔔 ১ মিনিট পর সব ইউজারকে নতুন ভিডিওর নোটিফিকেশন যাবে"
         " (একসাথে অনেক দিলে একটাই যাবে)।"
@@ -5129,10 +5259,20 @@ async def _save_upload_batch(batch):
                 "আবার যোগ করা হয়নি।")
         text = "\n".join(lines) + (notify_note if new_entries else "")
         if in_group:
-            try:
-                await bot.send_message(chat_id=chat_id, text=text)
-            except Exception as exc:
-                logger.warning("upload group confirm failed: %s", exc)
+            sent = False
+            for attempt in range(3):
+                try:
+                    await bot.send_message(chat_id=chat_id, text=text)
+                    sent = True
+                    break
+                except Exception as exc:
+                    logger.warning(
+                        "upload group confirm failed attempt=%s: %s",
+                        attempt + 1, exc)
+                    await asyncio.sleep(1 + attempt)
+            logger.info(
+                "upload confirm %s: chat=%s group messages=%s",
+                "sent" if sent else "FAILED", chat_id, len(message_ids))
         else:
             await _confirm_and_delete_upload(
                 bot, chat_id, message_ids, text,
