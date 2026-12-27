@@ -311,6 +311,43 @@ class _RateLimiter:
             await asyncio.sleep(wait)
 
 
+# ---- Bulk share/upload freeze fix (2026-12-27) ----
+# 94টা forwarded video একসাথে handle হলে প্রতিটা DB thread +
+# confirm send + chat delete Telegram pool/event loop ভরে
+# FREEZE 159s হয়েছিল। এখন upload queue-তে থাকে: একবারে
+# মাত্র ২টা save, confirm+cleanup একবারে ৩টা; বাকিগুলো
+# অপেক্ষা করে — একটাও বাদ যায় না, সব শেষে save হয়।
+# Broadcast অনেক upload pending থাকলে সরে দাঁড়ায়।
+_upload_semaphore = None
+_upload_confirm_semaphore = None
+_upload_pending = 0      # queue + চলমান upload মিলিয়ে
+_upload_active = 0
+
+
+def _get_upload_semaphore():
+    global _upload_semaphore
+    if _upload_semaphore is None:
+        _upload_semaphore = asyncio.Semaphore(2)
+    return _upload_semaphore
+
+
+def _get_upload_confirm_semaphore():
+    global _upload_confirm_semaphore
+    if _upload_confirm_semaphore is None:
+        _upload_confirm_semaphore = asyncio.Semaphore(3)
+    return _upload_confirm_semaphore
+
+
+async def _wait_for_uploads_to_drain(max_wait=60.0):
+    # Broadcast chunk শুরুর আগে: অনেক share pending থাকলে
+    # upload শেষ হতে দাও, যাতে দুটো একসাথে pool না ভরে।
+    # সর্বোচ্চ max_wait পর broadcast নিজেই এগোয় (অনাহার নয়)।
+    waited = 0.0
+    while _upload_pending > 8 and waited < max_wait:
+        await asyncio.sleep(0.5)
+        waited += 0.5
+
+
 _broadcast_rate_limiter = _RateLimiter(14)  # album+জবাব+delete মিলিয়ে Telegram ~30/s সীমার ভেতরে
 _delete_rate_limiter = _RateLimiter(8)  # delete API call/সেকেন্ড; জবাবের জায়গা থাকে
 _panel_inflight = set()  # একই চ্যাটে প্যানেল পাঠানো চললে duplicate চাপ বাদ
@@ -2604,7 +2641,17 @@ def _reply_bg(message, text, reply_markup=None, parse_mode=None):
 async def _confirm_and_delete_upload(bot, message, text, reply_markup=None):
     """আপলোডের confirmation পাঠিয়ে অ্যাডমিনের পাঠানো ভিডিও
     মেসেজটা চ্যাট history থেকে মুছে দাও — বাজে ভিডিও চ্যাটে
-    পড়ে থাকবে না। ভিডিওটা বটের লিস্টে জমা থাকবেই।"""
+    পড়ে থাকবে না। ভিডিওটা বটের লিস্টে জমা থাকবেই।
+    Bulk share-এ ৬৯টা একসাথে চলেছিল বলে এখন একবারে ৩টা;
+    বাকিগুলো queue-তে অপেক্ষা করে, cleanup বাদ যায় না।"""
+    async with _get_upload_confirm_semaphore():
+        # বাটন/কমান্ডের জবাব আগে যাক।
+        await _yield_to_interactive(max_wait=1.0)
+        await _confirm_and_delete_upload_inner(
+            bot, message, text, reply_markup)
+
+
+async def _confirm_and_delete_upload_inner(bot, message, text, reply_markup=None):
     try:
         await bot.send_message(
             chat_id=message.chat_id, text=text, reply_markup=reply_markup)
@@ -3893,12 +3940,12 @@ async def _load_log_loop():
             logger.info(
                 "load: pending_replies=%s active_sends=%s "
                 "bg_tasks=%s sessions=%s play_tokens=%s "
-                "pending_ops=%s track_queue=%s",
+                "pending_ops=%s track_queue=%s upload_pending=%s",
                 _interactive_pending, _interactive_active,
                 len(_bg_reply_tasks),
                 sum(len(v) for v in _watch_sessions.values()),
                 len(_play_tokens), len(_pending_ops),
-                len(_track_queue))
+                len(_track_queue), _upload_pending)
         except Exception:
             pass
 
@@ -4651,6 +4698,27 @@ async def handle_video_upload(update: Update, context: ContextTypes.DEFAULT_TYPE
         getattr(message, "forward_origin", None) is not None
         or getattr(message, "forward_date", None) is not None
     )
+    # Bulk share queue: একবারে ২টা save, বাকি অপেক্ষা।
+    # Handler background-এ চলে বলে queue-তে থাকলেও অন্য
+    # কমান্ড/বাটন আটকায় না; প্রতিটা video শেষে save হয়।
+    global _upload_pending, _upload_active
+    _upload_pending += 1
+    try:
+        async with _get_upload_semaphore():
+            _upload_active += 1
+            try:
+                await _save_uploaded_video(
+                    update, context, message, user_id, in_group,
+                    forwarded, file_id, file_unique_id)
+            finally:
+                _upload_active -= 1
+    finally:
+        _upload_pending -= 1
+
+
+async def _save_uploaded_video(update, context, message, user_id,
+                               in_group, forwarded, file_id,
+                               file_unique_id):
     existing = await asyncio.to_thread(find_video_by_unique_id, file_unique_id)
     if existing is not None:
         old_id, old_title = existing
@@ -5211,6 +5279,9 @@ async def do_broadcast(bot, text):
     for i in range(0, len(user_ids), 100):
         # প্রতি ইউজারে নয়, chunk-এ একবার ছোট্ট বিরতি:
         # বাটনের জবাব বাকি থাকলে সেটা আগে যাক।
+        # অনেক bulk upload pending থাকলে broadcast সরে
+        # দাঁড়ায় — upload save আগে, তারপর broadcast।
+        await _wait_for_uploads_to_drain()
         await _yield_to_interactive(max_wait=0.5)
         await asyncio.gather(
             *(_send(uid) for uid in user_ids[i:i + 100]))
