@@ -3460,12 +3460,43 @@ async def handle_unknown(update: Update, context: ContextTypes.DEFAULT_TYPE):
     ))
 
 
+_admin_photo_cleanup = {}  # chat_id -> [bot, [message_id, ...], task]
+
+
+async def _flush_admin_photo_cleanup(chat_id):
+    """শেয়ারের সাথে আসা অ্যাডমিনের পিকগুলো একসাথে মুছো —
+    ভিডিওর মতোই reliable delete/retry + safety-net।"""
+    await asyncio.sleep(0.5)
+    entry = _admin_photo_cleanup.pop(chat_id, None)
+    if not entry:
+        return
+    bot, ids = entry[0], entry[1]
+    failed = await _confirm_and_delete_upload(bot, chat_id, ids, None)
+    logger.info(
+        "admin photo cleanup: chat=%s deleted=%s failed=%s",
+        chat_id, len(ids) - len(failed), len(failed))
+
+
 async def handle_photo(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if update.message is None or (
         update.message.chat and update.message.chat.type != "private"
     ):
         return
     track_user(update.effective_user)
+    if is_admin(update.effective_user.id):
+        # অ্যাডমিন শেয়ারের সাথে পিক পাঠালে সেভ হবে না, কিন্তু
+        # চ্যাট থেকে মুছে যাবে (ডুপ্লিকেট ভিডিওর মতোই সব মুছবে)।
+        message = update.message
+        queue_pending_deletes(
+            message.chat_id, [message.message_id], time.time() + 600)
+        entry = _admin_photo_cleanup.get(message.chat_id)
+        if entry is None:
+            entry = [context.bot, [], None]
+            _admin_photo_cleanup[message.chat_id] = entry
+            entry[2] = asyncio.ensure_future(
+                _flush_admin_photo_cleanup(message.chat_id))
+        entry[1].append(message.message_id)
+        return
     _reply_bg(
         update.message,
         "📥 ভিডিও ডাউনলোড করতে লিংক পাঠাও, আর 🎬 ভিডিও দেখতে "
@@ -7092,7 +7123,10 @@ def main():
             _background_handler(handle_import_document),
         )
     )
-    application.add_handler(MessageHandler(filters.PHOTO, handle_photo))
+    # পিক (সরাসরি photo বা image ফাইল): অ্যাডমিনেরটা শেয়ারের
+    # সাথে এলে চ্যাট থেকে মুছে যাবে, অন্যেরটা আগের জবাব পাবে।
+    application.add_handler(MessageHandler(
+        filters.PHOTO | filters.Document.IMAGE, handle_photo))
     async def _on_error(update, context):
         logger.warning("handler error: %s", context.error)
     application.add_error_handler(_on_error)
