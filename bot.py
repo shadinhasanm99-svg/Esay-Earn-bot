@@ -2922,26 +2922,77 @@ async def _confirm_and_delete_upload(bot, chat_id, message_ids, text,
             "sent" if sent else "FAILED", chat_id, len(message_ids))
     ids = [int(m) for m in dict.fromkeys(message_ids) if m]
     if not ids:
-        return
-    delete_many = getattr(bot, "delete_messages", None)
-    for i in range(0, len(ids), 100):
-        chunk = ids[i:i + 100]
-        try:
-            if delete_many is not None and len(chunk) > 1:
-                await delete_many(chat_id=chat_id, message_ids=chunk)
-            else:
-                for mid in chunk:
-                    await bot.delete_message(
-                        chat_id=chat_id, message_id=mid)
-        except Exception as exc:
-            # Bulk fail হলে একটা একটা করে চেষ্টা — cleanup বাদ নয়।
-            logger.warning("upload bulk delete failed: %s", exc)
+        return []
+    failed = await _delete_upload_originals(bot, chat_id, ids)
+    # সফলগুলোর safety-net হিসাব সরাও; ব্যর্থগুলো pending_deletes-এ
+    # থেকে যাবে, sweeper পরে আবার মুছবে (restart হলেও)।
+    done = [m for m in ids if m not in set(failed)]
+    if done:
+        queue_forget_pending_deletes(chat_id, done)
+    if failed:
+        queue_pending_deletes(chat_id, failed, time.time() + 60)
+    logger.info(
+        "upload cleanup: chat=%s deleted=%s failed=%s",
+        chat_id, len(done), len(failed))
+    return failed
+
+
+async def _delete_upload_originals(bot, chat_id, ids):
+    """Original মেসেজ মুছো: ≤100 chunk, retry_after মানা, bulk
+    ব্যর্থ হলে অর্ধেক করে ভাগ (একটা খারাপ id পুরো chunk আটকাবে
+    না), শেষে একটা একটা। ব্যর্থ id ফেরত দাও — চুপচাপ বাদ নয়।"""
+    failed = []
+
+    async def _one(mid):
+        for attempt in range(3):
+            try:
+                await bot.delete_message(chat_id=chat_id, message_id=mid)
+                return True
+            except Exception as exc:
+                if "not found" in str(exc).lower() or \
+                        "message to delete not found" in str(exc).lower():
+                    return True  # আগেই মোছা — কাজ শেষ
+                wait = getattr(exc, "retry_after", None)
+                if attempt < 2:
+                    await asyncio.sleep(
+                        min(float(wait) + 0.5, 30) if wait else 1 + attempt)
+                else:
+                    logger.warning(
+                        "upload delete failed chat=%s msg=%s: %s",
+                        chat_id, mid, exc)
+        return False
+
+    async def _chunk(chunk):
+        if len(chunk) == 1:
+            if not await _one(chunk[0]):
+                failed.append(chunk[0])
+            return
+        delete_many = getattr(bot, "delete_messages", None)
+        if delete_many is None:
             for mid in chunk:
-                try:
-                    await bot.delete_message(
-                        chat_id=chat_id, message_id=mid)
-                except Exception:
-                    pass
+                await _chunk([mid])
+            return
+        for attempt in range(3):
+            try:
+                await delete_many(chat_id=chat_id, message_ids=chunk)
+                return
+            except Exception as exc:
+                wait = getattr(exc, "retry_after", None)
+                if wait is not None and attempt < 2:
+                    await asyncio.sleep(min(float(wait) + 0.5, 30))
+                    continue
+                logger.warning(
+                    "upload bulk delete failed chat=%s count=%s: %s",
+                    chat_id, len(chunk), exc)
+                break
+        # Bulk হলো না — অর্ধেক করে, শেষে একটা একটা।
+        mid = len(chunk) // 2
+        await _chunk(chunk[:mid])
+        await _chunk(chunk[mid:])
+
+    for i in range(0, len(ids), 100):
+        await _chunk(ids[i:i + 100])
+    return failed
 
 
 async def _send_quiet(bot, chat_id, text, reply_markup=None):
@@ -5140,6 +5191,12 @@ def _enqueue_upload(job):
     """Upload job queue-তে রাখো; একই ভিডিও queue-তে থাকলে
     duplicate job নয় — cleanup-এর জন্য extra হিসেবে যোগ হয়।"""
     global _upload_pending
+    # Safety-net: save+cleanup-এর আগেই restart/crash হলে original
+    # যেন চ্যাটে পড়ে না থাকে — ১০ মিনিট পর sweeper মুছবে। Save
+    # ব্যর্থ হলে worker এই হিসাব সরিয়ে দেবে (আবার share করা যাবে)।
+    if not job["in_group"]:
+        queue_pending_deletes(
+            job["chat_id"], [job["message_id"]], time.time() + 600)
     unique = job["file_unique_id"]
     if unique and unique in _upload_jobs_by_unique:
         _upload_jobs_by_unique[unique]["extras"].append(job)
@@ -5188,6 +5245,14 @@ async def _upload_worker():
                 batch.append(queue.get_nowait())
             except asyncio.QueueEmpty:
                 break
+        # Batch নেওয়ার সাথে সাথে unique ছাড়ো: এরপর একই ভিডিও
+        # আবার এলে সেটা নতুন job হবে (duplicate হিসেবে গণনা +
+        # original cleanup হবে) — আগের মতো extras-এ আটকে থেকে
+        # confirm/delete ছাড়া হারাবে না।
+        for _job in batch:
+            if _upload_jobs_by_unique.get(
+                    _job["file_unique_id"]) is _job:
+                del _upload_jobs_by_unique[_job["file_unique_id"]]
         _upload_active += len(batch)
         logger.info(
             "upload batch start: %s job(s) queue=%s pending=%s",
@@ -5207,6 +5272,15 @@ async def _upload_worker():
             logger.warning("upload batch failed: %s", exc)
             # Save ব্যর্থ হলে original মুছো না — অ্যাডমিন আবার
             # share দিতে পারবে; জানিয়ে দাও।
+            # Save ব্যর্থ: safety-net সরাও, original থাকুক যাতে
+            # অ্যাডমিন আবার share দিতে পারে।
+            for job in batch:
+                if not job["in_group"]:
+                    queue_forget_pending_deletes(
+                        job["chat_id"],
+                        [job["message_id"]] + [
+                            e["message_id"] for e in job["extras"]
+                            if not e["in_group"]])
             by_chat = {}
             for job in batch:
                 by_chat.setdefault(job["chat_id"], job)
