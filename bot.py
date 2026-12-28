@@ -255,6 +255,7 @@ _interactive_pending = 0        # বাটন/কমান্ডের জব�
 _delete_semaphore = None        # সব ডিলিট মিলিয়ে একটাই সীমা
 _broadcast_semaphore = None     # broadcast+নোটিফিকেশন মিলিয়ে একটাই
 _user_send_semaphores = {}      # chat_id -> একবারে এক ব্যাচ পাঠানো
+_watch_send_semaphore = None    # round8: একসাথে সর্বোচ্চ ৮ ব্যাচ
 _keyboard_cache = {}
 _views_flush_lock = threading.Lock()
 _views_flushing = False
@@ -287,18 +288,26 @@ class _RateLimiter:
     ঘুম lock-এর বাইরে — তাই অন্য কাজ আটকায় না।
     """
 
-    def __init__(self, per_second):
+    def __init__(self, per_second, pause_threshold=20):
         self._interval = 1.0 / per_second
         self._next_slot = 0.0
         self._lock = None
+        self._pause_threshold = pause_threshold
 
     async def acquire(self):
         # পেছনের কাজ (broadcast/delete): বাটনের জবাব বাকি থাকলে
         # slot বুক করার আগেই সরে দাঁড়াও (সর্বোচ্চ ২ সেকেন্ড)।
+        # Round8: জবাবের লাইন বড় হলে পেছনের কাজ পুরো থামে
+        # (আগে সর্বোচ্চ ২s সরে তারপর ঢুকে পড়ত — 300 জবাব
+        # জমে 41s লাগত)। 60s escape: pending আটকে থাকলে
+        # broadcast/delete চিরদিন থামবে না।
         waited = 0.0
-        while _interactive_pending > 0 and waited < 2.0:
-            await asyncio.sleep(0.1)
-            waited += 0.1
+        while (_interactive_pending > self._pause_threshold
+               and waited < 60.0):
+            await asyncio.sleep(0.2)
+            waited += 0.2
+        if _interactive_pending > 0:
+            await asyncio.sleep(0.05)
         if self._lock is None:
             self._lock = asyncio.Lock()
         loop = asyncio.get_running_loop()
@@ -347,7 +356,7 @@ _reply_send_semaphore = None
 def _get_reply_send_semaphore():
     global _reply_send_semaphore
     if _reply_send_semaphore is None:
-        _reply_send_semaphore = asyncio.Semaphore(16)
+        _reply_send_semaphore = asyncio.Semaphore(24)  # round8: worker 24, pool 64-এর ভেতরে
     return _reply_send_semaphore
 
 
@@ -361,7 +370,7 @@ async def _wait_for_uploads_to_drain():
 
 
 _broadcast_rate_limiter = _RateLimiter(20)  # album+জবাব+delete মিলিয়ে Telegram ~30/s সীমার ভেতরে
-_delete_rate_limiter = _RateLimiter(18)  # delete API call/সেকেন্ড; জবাবের জায়গা থাকে
+_delete_rate_limiter = _RateLimiter(18, pause_threshold=60)  # delete API call/সেকেন্ড; জবাবের জায়গা থাকে
 _panel_inflight = set()  # একই চ্যাটে প্যানেল পাঠানো চললে duplicate চাপ বাদ
 
 
@@ -370,6 +379,9 @@ async def _yield_to_interactive(max_wait=0.3):
     # থাকলে সরে দাঁড়াও, যাতে panel/range/play চাপ ~১ সেকেন্ডে
     # জবাব পায়। সর্বোচ্চ max_wait পর নিজেই এগোয় (অনাহার নয়),
     # আর semaphore ছোট বলে তখনও জবাবের লাইন আটকায় না।
+    # লাইন বড় হলে বেশি অপেক্ষা — জবাব আগে শেষ হোক।
+    if _interactive_pending > 50:
+        max_wait = max(max_wait, 10.0)
     waited = 0.0
     while _interactive_pending > 0 and waited < max_wait:
         await asyncio.sleep(0.2)
@@ -379,6 +391,8 @@ async def _yield_to_interactive(max_wait=0.3):
 async def _yield_before_album(max_wait=1.5):
     # অ্যালবাম পাঠানোর ঠিক আগে: কারো বাটনের জবাব বাকি থাকলে
     # অল্পক্ষণ সরে দাঁড়াও — জবাবটা আগে যাক, তারপর অ্যালবাম।
+    if _interactive_pending > 30:
+        max_wait = max(max_wait, 5.0)
     waited = 0.0
     while _interactive_pending > 0 and waited < max_wait:
         await asyncio.sleep(0.2)
@@ -525,8 +539,8 @@ def mark_users_blocked(user_ids):
     _blocked_users.update(ids)
     conn = db_connect()
     try:
-        for i in range(0, len(ids), 500):
-            chunk = ids[i:i + 500]
+        for i in range(0, len(ids), 100):
+            chunk = ids[i:i + 100]
             marks = ",".join("?" for _ in chunk)
             try:
                 conn.execute(
@@ -1628,6 +1642,30 @@ def add_videos_batch(items):
             results[i] = (vid, vtitle, False)
         return results
     now = datetime.now().isoformat(timespec="seconds")
+    # Round8: Turso compound SELECT term limit — 100 UNION ALL
+    # একসাথে দিলে "too many terms" হয়ে fallback-এ যেত।
+    # এখন 20 করে chunk, প্রতি chunk আলাদা insert+commit।
+    for _chunk_start in range(0, len(todo), 20):
+        _chunk_todo = todo[_chunk_start:_chunk_start + 20]
+        _chunk_missing = _insert_videos_chunk(items, _chunk_todo, now, results)
+        if _chunk_missing:
+            raise RuntimeError(
+                f"add_videos_batch: {len(_chunk_missing)} video "
+                "save verify failed")
+    for i, first in intra_dup.items():
+        vid, vtitle, _n = results[first]
+        results[i] = (vid, vtitle, False)
+    _drop = globals().get("_drop_admin_screen")
+    if _drop:
+        _drop("videos:")
+    drop = globals().get("_drop_admin_text_cache")
+    if drop:
+        drop()
+    return results
+
+
+def _insert_videos_chunk(items, todo, now, results):
+    global _last_known_video_total
     for _attempt in range(2):
         if not todo:
             break
@@ -1698,19 +1736,7 @@ def add_videos_batch(items):
             logger.warning(
                 "add_videos_batch: %s commit verify missing, retry",
                 len(todo))
-    if todo:
-        raise RuntimeError(
-            f"add_videos_batch: {len(todo)} video save verify failed")
-    for i, first in intra_dup.items():
-        vid, vtitle, _n = results[first]
-        results[i] = (vid, vtitle, False)
-    _drop = globals().get("_drop_admin_screen")
-    if _drop:
-        _drop("videos:")
-    drop = globals().get("_drop_admin_text_cache")
-    if drop:
-        drop()
-    return results
+    return todo
 
 
 def find_video_by_unique_id(file_unique_id):
@@ -1906,8 +1932,8 @@ def flush_pending_views():
         # executemany = সারি প্রতি Turso round-trip। CASE batch:
         # ১০০ ভিডিওর ভিউ একটাই query-তে।
         items = list(counts.items())
-        for k in range(0, len(items), 100):
-            chunk = items[k:k + 100]
+        for k in range(0, len(items), 50):
+            chunk = items[k:k + 50]
             cases = " ".join("WHEN ? THEN ?" for _ in chunk)
             marks = ",".join("?" for _ in chunk)
             flat = [v for vid, n in chunk for v in (vid, n)]
@@ -2817,8 +2843,8 @@ async def _download_worker():
             _download_queue.task_done()
 
 
-async def _reply_quiet(message, text, reply_markup=None, parse_mode=None):
-    for attempt in range(3):
+async def _reply_quiet(message, text, reply_markup=None, parse_mode=None, _attempt=0):
+    for attempt in range(_attempt, 3):
         try:
             async with _get_reply_send_semaphore():
                 await message.reply_text(
@@ -2832,8 +2858,16 @@ async def _reply_quiet(message, text, reply_markup=None, parse_mode=None):
                 return
             wait = getattr(exc, "retry_after", None)
             if wait is not None and attempt < 2:
-                await asyncio.sleep(min(float(wait) + 0.5, 30))
-                continue
+                # Round8: flood-wait-এ worker আটকে রাখলে পেছনের
+                # 300 জবাব জমে যায়। Worker ছেড়ে দাও, সময় হলে
+                # আবার queue-তে ঢুকবে।
+                async def _later(_a=attempt + 1, _w=float(wait)):
+                    await asyncio.sleep(min(_w + 0.5, 30))
+                    _spawn_interactive(_reply_quiet(
+                        message, text, reply_markup, parse_mode,
+                        _attempt=_a))
+                _spawn(_later())
+                return
             if (_is_network_error(exc)
                     or "pool" in type(exc).__name__.lower()
                     or "pool" in str(exc).lower()) and attempt < 2:
@@ -2848,13 +2882,15 @@ async def _reply_quiet(message, text, reply_markup=None, parse_mode=None):
 # কাজ নেয়; task সংখ্যা সবসময় বাঁধা, জবাবের ক্রমও থাকে।
 _interactive_queue = None
 _interactive_workers_started = False
-INTERACTIVE_WORKERS = 12
+INTERACTIVE_WORKERS = 24  # round8: 12-তে 300 জবাব জমত
+_interactive_seq = 0
+_HIGH_PRIORITY = ("panel", "admin", "gate", "range", "page-edit")
 
 
 def _ensure_interactive_workers():
     global _interactive_queue, _interactive_workers_started
     if _interactive_queue is None:
-        _interactive_queue = asyncio.Queue()
+        _interactive_queue = asyncio.PriorityQueue()
     if _interactive_workers_started:
         return
     _interactive_workers_started = True
@@ -2865,7 +2901,7 @@ def _ensure_interactive_workers():
 async def _interactive_worker():
     global _interactive_pending
     while True:
-        coro, name = await _interactive_queue.get()
+        _prio, _seq, coro, name = await _interactive_queue.get()
         _t0 = time.time()
         try:
             await coro
@@ -2887,10 +2923,13 @@ def _spawn_interactive(coro, name="interactive"):
     """বাটন/কমান্ডের জবাব queue-তে রাখো: pending হিসেবে
     গণনা হয়, তাই ডিলিট/broadcast/অ্যালবাম সরে দাঁড়িয়ে
     এটাকে আগে যেতে দেয়।"""
-    global _interactive_pending
+    global _interactive_pending, _interactive_seq
     _ensure_interactive_workers()
     _interactive_pending += 1
-    _interactive_queue.put_nowait((coro, name))
+    _interactive_seq += 1
+    # panel/admin/gate/range আগে, সাধারণ জবাব পরে।
+    prio = 0 if name.startswith(_HIGH_PRIORITY) else 1
+    _interactive_queue.put_nowait((prio, _interactive_seq, coro, name))
 
 
 def _reply_bg(message, text, reply_markup=None, parse_mode=None):
@@ -3780,12 +3819,14 @@ def forget_pending_deletes(chat_id, message_ids):
         return
     conn = db_connect()
     try:
-        placeholders = ",".join("?" for _ in rows)
-        conn.execute(
-            "DELETE FROM pending_deletes "
-            f"WHERE chat_id = ? AND message_id IN ({placeholders})",
-            [chat_id] + [row[1] for row in rows],
-        )
+        for k in range(0, len(rows), 100):
+            chunk = rows[k:k + 100]
+            placeholders = ",".join("?" for _ in chunk)
+            conn.execute(
+                "DELETE FROM pending_deletes "
+                f"WHERE chat_id = ? AND message_id IN ({placeholders})",
+                [chat_id] + [row[1] for row in chunk],
+            )
         conn.commit()
     except Exception as exc:
         logger.warning("forget_pending_deletes failed: %s", exc)
@@ -3813,8 +3854,8 @@ def _pending_ops_worker():
     while True:
         time.sleep(0.5)
         with _pending_ops_lock:
-            ops = _pending_ops[:5000]
-            del _pending_ops[:5000]
+            ops = _pending_ops[:1000]
+            del _pending_ops[:1000]
         if not ops:
             continue
         _t0 = time.time()
@@ -3832,8 +3873,8 @@ def _pending_ops_worker():
         try:
             conn = db_connect()
             try:
-                for k in range(0, len(records), 200):
-                    chunk = records[k:k + 200]
+                for k in range(0, len(records), 100):
+                    chunk = records[k:k + 100]
                     marks = ",".join("(?, ?, ?)" for _ in chunk)
                     flat = [v for row in chunk for v in row]
                     conn.execute(
@@ -3844,8 +3885,9 @@ def _pending_ops_worker():
                         "DO UPDATE SET delete_at = excluded.delete_at",
                         flat,
                     )
-                for k in range(0, len(forgets), 200):
-                    chunk = forgets[k:k + 200]
+                conn.commit()  # round8: লম্বা transaction নয়
+                for k in range(0, len(forgets), 50):
+                    chunk = forgets[k:k + 50]
                     marks = ",".join("(?, ?)" for _ in chunk)
                     flat = [v for row in chunk for v in row]
                     conn.execute(
@@ -4587,7 +4629,7 @@ async def _send_all_watch_videos_inner(bot, chat_id, message_ids=None,
                 ]
                 global _album_send_semaphore
                 if _album_send_semaphore is None:
-                    _album_send_semaphore = asyncio.Semaphore(3)
+                    _album_send_semaphore = asyncio.Semaphore(6)  # round8
                 messages = None
                 await _yield_before_album()
                 for _attempt in range(3):
@@ -4688,14 +4730,21 @@ async def _send_all_watch_videos(bot, chat_id, message_ids=None,
         sem = asyncio.Semaphore(1)
         _user_send_semaphores[chat_id] = sem
     async with sem:
-        _interactive_active += 1
-        try:
-            return await _send_all_watch_videos_inner(
-                bot, chat_id, message_ids=message_ids,
-                delete_at=delete_at, batch_index=batch_index,
-            )
-        finally:
-            _interactive_active -= 1
+        # Round8: 547 session একসাথে header/album পাঠিয়ে
+        # Telegram flood তুলত। একবারে 8টা ব্যাচ পাঠানো,
+        # বাকিরা অপেক্ষা — জবাবের লাইন তখন এগোতে পারে।
+        global _watch_send_semaphore
+        if _watch_send_semaphore is None:
+            _watch_send_semaphore = asyncio.Semaphore(8)
+        async with _watch_send_semaphore:
+            _interactive_active += 1
+            try:
+                return await _send_all_watch_videos_inner(
+                    bot, chat_id, message_ids=message_ids,
+                    delete_at=delete_at, batch_index=batch_index,
+                )
+            finally:
+                _interactive_active -= 1
 
 
 async def _run_video_watch_session(
@@ -5937,7 +5986,7 @@ async def do_broadcast(bot, text):
                 )
             return
 
-    for i in range(0, len(user_ids), 50):
+    for i in range(0, len(user_ids), 20):  # round8: 50 task একসাথে নয়
         # প্রতি ইউজারে নয়, chunk-এ একবার ছোট্ট বিরতি:
         # বাটনের জবাব বাকি থাকলে সেটা আগে যাক।
         # অনেক bulk upload pending থাকলে broadcast সরে
@@ -5945,7 +5994,7 @@ async def do_broadcast(bot, text):
         await _wait_for_uploads_to_drain()
         await _yield_to_interactive(max_wait=0.5)
         await asyncio.gather(
-            *(_send(uid) for uid in user_ids[i:i + 50]))
+            *(_send(uid) for uid in user_ids[i:i + 20]))
     logger.info(
         "broadcast done: sent %s, failed %s, %.0fs",
         sent, failed, time.time() - started,
@@ -5962,8 +6011,8 @@ async def do_broadcast(bot, text):
         def _save_refs():
             conn = db_connect()
             try:
-                for i in range(0, len(sent_refs), 200):
-                    chunk = sent_refs[i:i + 200]
+                for i in range(0, len(sent_refs), 100):
+                    chunk = sent_refs[i:i + 100]
                     marks = ",".join("(?, ?, ?)" for _ in chunk)
                     flat = [v for row in chunk for v in row]
                     conn.execute(
@@ -6047,8 +6096,8 @@ async def delete_last_broadcast(bot):
             else:
                 keep = set(failed_refs)
                 gone = [r for r in refs if (r[0], r[1]) not in keep]
-                for i in range(0, len(gone), 200):
-                    chunk = gone[i:i + 200]
+                for i in range(0, len(gone), 50):
+                    chunk = gone[i:i + 50]
                     marks = ",".join("(?, ?)" for _ in chunk)
                     flat = [v for row in chunk for v in row]
                     conn.execute(
