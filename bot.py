@@ -263,7 +263,7 @@ _views_flushing = False
 def _get_delete_semaphore():
     global _delete_semaphore
     if _delete_semaphore is None:
-        _delete_semaphore = asyncio.Semaphore(6)  # bulk call; rate limiter-এ গতি বাঁধা
+        _delete_semaphore = asyncio.Semaphore(10)  # bulk call; rate limiter-এ গতি বাঁধা
     return _delete_semaphore
 
 
@@ -275,7 +275,7 @@ def _get_broadcast_semaphore():
         # পেত না। এখন ১৫টা সমান্তরাল, কিন্তু নিচের rate
         # limiter মোট গতি ~২৪/সেকেন্ডে বেঁধে রাখে (Telegram
         # সীমা ~৩০/সেকেন্ড) — বাটনের জবাবের জন্য জায়গা থাকে।
-        _broadcast_semaphore = asyncio.Semaphore(5)  # round2: pool-এ জবাবের জায়গা রাখতে ৫
+        _broadcast_semaphore = asyncio.Semaphore(10)  # round5: 7742 ইউজারে খবর দ্রুত শেষ, জমা কম
     return _broadcast_semaphore
 
 
@@ -360,8 +360,8 @@ async def _wait_for_uploads_to_drain():
         await asyncio.sleep(0.5)
 
 
-_broadcast_rate_limiter = _RateLimiter(10)  # album+জবাব+delete মিলিয়ে Telegram ~30/s সীমার ভেতরে
-_delete_rate_limiter = _RateLimiter(12)  # delete API call/সেকেন্ড; জবাবের জায়গা থাকে
+_broadcast_rate_limiter = _RateLimiter(20)  # album+জবাব+delete মিলিয়ে Telegram ~30/s সীমার ভেতরে
+_delete_rate_limiter = _RateLimiter(18)  # delete API call/সেকেন্ড; জবাবের জায়গা থাকে
 _panel_inflight = set()  # একই চ্যাটে প্যানেল পাঠানো চললে duplicate চাপ বাদ
 
 
@@ -665,6 +665,20 @@ def _rebuild_video_index():
     _total_views_cache = total_views
     _last_known_video_total = len(_videos_cache)
     _last_known_total_views = total_views
+
+
+def video_display_no(video_id):
+    """ইউজারকে দেখানো নম্বর: মোট ভিডিওর মধ্যে অবস্থান (১..মোট)।
+
+    DB id-তে ফাঁক থাকতে পারে (মোছা/ফলব্যাক), তাই কাঁচা id
+    দেখালে নম্বর ৬৭৭ থেকে ৩৭৩৪-এ লাফ দেয় (2026-12-28)।
+    Cache-এ অবস্থান জানা থাকলে সেটাই দেখাও — নতুন batch-এর
+    নম্বর সবসময় মোট হিসাবের শেষে টানা থাকবে।"""
+    if _videos_cache is not None:
+        pos = _video_pos.get(video_id)
+        if pos is not None and pos < len(_videos_cache):
+            return len(_videos_cache) - pos
+    return video_id
 
 # এই এররগুলো SQL-এর নিজের ভুল (যেমন কলাম আগেই আছে) —
 # কানেকশন ভাঙেনি, তাই আবার কানেক্ট/ফলব্যাক করা যাবে না।
@@ -1358,7 +1372,8 @@ def preload_caches():
                     rows = _fetch_all_chunked(conn.execute(
                         "SELECT user_id, username, first_name, "
                         "COALESCE(blocked, 0), "
-                        "(SELECT COUNT(*) FROM pending_deletes), "
+                        "(SELECT COUNT(*) FROM pending_deletes "
+                        "WHERE delete_at <= strftime('%s','now')), "
                         "(SELECT MIN(delete_at) FROM pending_deletes) "
                         "FROM users "
                         "ORDER BY joined_at DESC, user_id DESC"))
@@ -1487,6 +1502,10 @@ def add_video(file_id, title, file_unique_id=""):
     Returns (video_id, title)।
     """
     global _last_known_video_total
+    if not _db_authoritative():
+        # Turso থাকতে ফলব্যাক ফাইলে ভিডিও লিখলে id ছোট হয়ে
+        # হিসাব ওলটপালট হয় আর restart-এ ভিডিও হারায়।
+        raise RuntimeError("turso unreachable: video save deferred")
     # Round2 idempotent save: commit fail হলে (Turso Hrana
     # হারালে) আগের code চুপচাপ সফল ভাবত — ভিডিও হারাতে
     # পারত। এখন file_unique_id দিয়ে যাচাই করে একবার
@@ -1579,8 +1598,12 @@ def add_videos_batch(items):
     cache যাচাই), commit হারালে missing গুলো একবার retry।
     থ্রেড থেকে ডাকো।"""
     global _last_known_video_total
+    if not _db_authoritative():
+        raise RuntimeError("turso unreachable: video save deferred")
     results = [None] * len(items)
     todo = []
+    intra_dup = {}  # একই batch-এ একই unique আবার এলে (i -> প্রথম i)
+    seen_todo = {}
     try:
         _load_videos_cache_sync()
     except Exception:
@@ -1592,9 +1615,17 @@ def add_videos_batch(items):
         elif not unique:
             vid, vtitle = add_video(file_id, title, unique)
             results[i] = (vid, vtitle, True)
+        elif unique in seen_todo:
+            # UNION ALL-এর WHERE NOT EXISTS একই insert-এর
+            # আগের সারি দেখে না — একই unique দুইবার ঢুকত।
+            intra_dup[i] = seen_todo[unique]
         else:
+            seen_todo[unique] = i
             todo.append(i)
     if not todo:
+        for i, first in intra_dup.items():
+            vid, vtitle, _n = results[first]
+            results[i] = (vid, vtitle, False)
         return results
     now = datetime.now().isoformat(timespec="seconds")
     for _attempt in range(2):
@@ -1653,6 +1684,8 @@ def add_videos_batch(items):
                         vid, file_id, vtitle or title, 0, now, unique))
             else:
                 missing.append(i)
+        if new_rows and not _db_authoritative():
+            raise RuntimeError("turso lost mid-save: cache not updated")
         if new_rows:
             if _videos_cache is not None:
                 new_rows.sort(key=lambda r: r[0], reverse=True)
@@ -1668,6 +1701,9 @@ def add_videos_batch(items):
     if todo:
         raise RuntimeError(
             f"add_videos_batch: {len(todo)} video save verify failed")
+    for i, first in intra_dup.items():
+        vid, vtitle, _n = results[first]
+        results[i] = (vid, vtitle, False)
     _drop = globals().get("_drop_admin_screen")
     if _drop:
         _drop("videos:")
@@ -2118,9 +2154,10 @@ async def _new_video_notify_worker(bot):
             if wait > 0:
                 await asyncio.sleep(wait)
                 continue
-            titles = list(_pending_new_video_titles)
-            _pending_new_video_titles.clear()
-            _pending_new_video_since = 0.0
+            titles = list(_pending_new_video_titles[:100])
+            del _pending_new_video_titles[:100]
+            if not _pending_new_video_titles:
+                _pending_new_video_since = 0.0
             if not new_video_notify_enabled():
                 continue  # এর মধ্যে বন্ধ করে দিলে পাঠাবে না
             text = new_video_notification_text(titles)
@@ -2168,6 +2205,14 @@ def schedule_new_video_notification(bot, title):
         return False
     _pending_new_video_titles.append(title or "")
     loop = asyncio.get_running_loop()
+    if len(_pending_new_video_titles) >= 100:
+        # জমতে জমতে ৫৯৩-এর মতো বিশাল সংখ্যা নয়: ১০০ হলেই
+        # এই রাউন্ডের খবর পাঠাও, বাকি পরের রাউন্ডে।
+        _new_video_notify_deadline = loop.time()
+        if _new_video_notify_task is None or _new_video_notify_task.done():
+            _new_video_notify_task = loop.create_task(
+                _new_video_notify_worker(bot))
+        return True
     if not _pending_new_video_since:
         _pending_new_video_since = loop.time()
     # শেষ আপলোডের ৬০ সেকেন্ড পর, কিন্তু টানা আপলোড চললেও
@@ -3684,10 +3729,10 @@ def _pending_ops_worker():
     # মেসেজের record/forget বারবার এলে শেষটাই থাকে। একটাই
     # Turso কানেকশন, একটাই commit — user reply আটকায় না।
     while True:
-        time.sleep(2.0)
+        time.sleep(0.5)
         with _pending_ops_lock:
-            ops = _pending_ops[:1000]
-            del _pending_ops[:1000]
+            ops = _pending_ops[:5000]
+            del _pending_ops[:5000]
         if not ops:
             continue
         _t0 = time.time()
@@ -3794,7 +3839,7 @@ def get_due_pending_deletes(now=None):
     try:
         rows = _fetch_all_chunked(conn.execute(
             "SELECT chat_id, message_id, delete_at FROM pending_deletes "
-            "WHERE delete_at <= ? ORDER BY delete_at LIMIT 6000",
+            "WHERE delete_at <= ? ORDER BY delete_at LIMIT 20000",
             (float(now),)), chunk=1000)
         if rows:
             _next_pending_due = min(row[2] for row in rows)
@@ -3939,8 +3984,7 @@ async def _bulk_delete(bot, chat_id, message_ids):
         if len(chunk) == 1:
             return  # স্থায়ী ব্যর্থ — হিসাব সরবে
         mid = len(chunk) // 2
-        await _solve(chunk[:mid])
-        await _solve(chunk[mid:])
+        await asyncio.gather(_solve(chunk[:mid]), _solve(chunk[mid:]))
 
     for k in range(0, len(ids), 100):
         await _solve(ids[k:k + 100])
@@ -4082,7 +4126,7 @@ async def _sweep_pending_deletes_inner(bot, now=None):
             await _one_chat(chat_id, ids)
 
     await asyncio.gather(
-        *(_sweep_worker() for _ in range(min(3, len(_chats)))),
+        *(_sweep_worker() for _ in range(min(8, len(_chats)))),
         return_exceptions=True,
     )
     logger.info(
@@ -4110,7 +4154,7 @@ async def _pending_delete_sweeper(bot):
             logger.warning("pending delete sweep failed: %s", exc)
         # বড় backlog শেষ হলে সাথে সাথে আবার — ১৫ সেকেন্ড
         # বসে থাকলে জমা কপি শেষ হতে দেরি হয়।
-        if done >= 500:
+        if done > 0:
             await asyncio.sleep(1)
         elif _next_pending_due_known and _next_pending_due:
             wait = _next_pending_due - time.time()
@@ -4171,7 +4215,7 @@ async def _delayed_delete_scheduler(bot):
 
         await asyncio.gather(
             *(_sched_worker()
-              for _ in range(min(3, len(due_buckets)))),
+              for _ in range(min(8, len(due_buckets)))),
             return_exceptions=True)
 
 
@@ -5149,7 +5193,16 @@ async def _upload_worker():
             "upload batch start: %s job(s) queue=%s pending=%s",
             len(batch), queue.qsize(), _upload_pending)
         try:
-            await _save_upload_batch(batch)
+            for _attempt in range(6):
+                try:
+                    await _save_upload_batch(batch)
+                    break
+                except Exception:
+                    if _attempt == 5:
+                        raise
+                    logger.warning(
+                        "upload batch retry %s/5 in 10s", _attempt + 1)
+                    await asyncio.sleep(10)
         except Exception as exc:
             logger.warning("upload batch failed: %s", exc)
             # Save ব্যর্থ হলে original মুছো না — অ্যাডমিন আবার
@@ -5161,7 +5214,10 @@ async def _upload_worker():
                 try:
                     await job["bot"].send_message(
                         chat_id=job["chat_id"],
-                        text="❌ ভিডিও আপলোড হয়নি — আবার share দাও।")
+                        text=(
+                            f"📥 পেয়েছি {len(batch)}টা · ✅ নতুন সেভ "
+                            f"0টা · ❌ ব্যর্থ {len(batch)}টা\n"
+                            "❌ ভিডিও আপলোড হয়নি — আবার share দাও।"))
                 except Exception:
                     pass
         finally:
@@ -5184,9 +5240,10 @@ async def _save_upload_batch(batch):
              for j in batch]
     results = await asyncio.to_thread(add_videos_batch, items)
     saved_new = sum(1 for _vid, _t, is_new in results if is_new)
+    received = len(batch) + sum(len(j["extras"]) for j in batch)
     logger.info(
-        "upload batch saved: jobs=%s new=%s duplicate=%s",
-        len(batch), saved_new, len(batch) - saved_new)
+        "upload batch saved: received=%s jobs=%s new=%s duplicate=%s",
+        received, len(batch), saved_new, received - saved_new)
     # নতুন ভিডিওর notification সাজাও (debounce — একটাই যাবে)।
     # Count শুধু সত্যি নতুন save হওয়া ভিডিওর — duplicate নয়।
     notify_scheduled = False
@@ -5221,11 +5278,11 @@ async def _save_upload_batch(batch):
             if not is_new:
                 text = (
                     "ℹ️ এই ভিডিওটা আগেই লিস্টে আছে, আবার যোগ করা হয়নি।\n\n"
-                    f"🔢 নম্বর: #{video_id}\n🎬 নাম: {title}")
+                    f"🔢 নম্বর: #{video_display_no(video_id)}\n🎬 নাম: {title}")
             elif job["forwarded"]:
                 text = (
                     f"✅ অটো আপলোড হয়ে গেছে!\n\n"
-                    f"🔢 নম্বর: #{video_id}\n🎬 নাম: {title}\n\n"
+                    f"🔢 নম্বর: #{video_display_no(video_id)}\n🎬 নাম: {title}\n\n"
                     "এখন সবাই \"🎬 ভিডিও দেখুন\" → ▶️ প্লে করুন চাপ দিয়ে "
                     "এটা দেখতে পারবে।\n"
                     "নাম বদলাতে বা ডিলিট করতে ⚙️ অ্যাডমিন প্যানেল → "
@@ -5233,7 +5290,7 @@ async def _save_upload_batch(batch):
             else:
                 text = (
                     f"✅ ভিডিও জমা হয়েছে!\n\n"
-                    f"🔢 নম্বর: #{video_id}\n🎬 নাম: {title}\n\n"
+                    f"🔢 নম্বর: #{video_display_no(video_id)}\n🎬 নাম: {title}\n\n"
                     "এখন সবাই \"🎬 ভিডিও দেখুন\" → ▶️ প্লে করুন চাপ দিয়ে "
                     "এটা দেখতে পারবে।\n"
                     "নাম বদলাতে বা ডিলিট করতে ⚙️ অ্যাডমিন প্যানেল → "
@@ -5242,9 +5299,12 @@ async def _save_upload_batch(batch):
                 bot, chat_id, message_ids, text,
                 reply_markup=main_menu(job["user_id"]))
             continue
-        lines = []
+        lines = [
+            f"📥 পেয়েছি {len(entries)}টা · ✅ নতুন সেভ "
+            f"{len(new_entries)}টা · ℹ️ ডুপ্লিকেট বাদ "
+            f"{len(dup_entries)}টা · ❌ ব্যর্থ 0টা"]
         if new_entries:
-            ids = [r[0] for _j, r in new_entries]
+            ids = [video_display_no(r[0]) for _j, r in new_entries]
             if len(ids) == 1:
                 lines.append(
                     f"✅ ভিডিও অটো আপলোড হয়ে গেছে: "
@@ -5253,10 +5313,7 @@ async def _save_upload_batch(batch):
                 lines.append(
                     f"✅ {len(ids)}টা ভিডিও অটো আপলোড হয়ে গেছে "
                     f"(#{min(ids)}–#{max(ids)})")
-        if dup_entries:
-            lines.append(
-                f"ℹ️ {len(dup_entries)}টা আগেই লিস্টে ছিল, "
-                "আবার যোগ করা হয়নি।")
+        # ডুপ্লিকেট সংখ্যা উপরের হিসাবের লাইনেই আছে।
         text = "\n".join(lines) + (notify_note if new_entries else "")
         if in_group:
             sent = False
@@ -5293,7 +5350,9 @@ def _stats_counts():
     try:
         row = conn.execute(
             "SELECT (SELECT COUNT(*) FROM users), "
-            "(SELECT COUNT(*) FROM pending_deletes)"
+            "(SELECT COUNT(*) FROM pending_deletes "
+            "WHERE delete_at <= ?)",
+            (time.time(),),
         ).fetchone()
     except Exception:
         if (_cached_user_count is not None
@@ -5338,7 +5397,7 @@ def _build_stats_text():
         f"👁 মোট ভিউ: {total_views}\n"
         f"📥 মোট ভিডিও ডাউনলোড হয়েছে: {_total_downloads}\n"
         f"💾 সংরক্ষণ: {db_storage_label()}\n"
-        f"🗑 অটো-ডিলিটের অপেক্ষায়: {pending_count}টা মেসেজ"
+        f"🗑 অটো-ডিলিট বাকি (মেয়াদ পেরিয়েছে): {pending_count}টা মেসেজ"
     )
 
 
@@ -5773,7 +5832,7 @@ async def do_broadcast(bot, text):
                 )
             return
 
-    for i in range(0, len(user_ids), 20):
+    for i in range(0, len(user_ids), 50):
         # প্রতি ইউজারে নয়, chunk-এ একবার ছোট্ট বিরতি:
         # বাটনের জবাব বাকি থাকলে সেটা আগে যাক।
         # অনেক bulk upload pending থাকলে broadcast সরে
@@ -5781,7 +5840,7 @@ async def do_broadcast(bot, text):
         await _wait_for_uploads_to_drain()
         await _yield_to_interactive(max_wait=0.5)
         await asyncio.gather(
-            *(_send(uid) for uid in user_ids[i:i + 20]))
+            *(_send(uid) for uid in user_ids[i:i + 50]))
     logger.info(
         "broadcast done: sent %s, failed %s, %.0fs",
         sent, failed, time.time() - started,
