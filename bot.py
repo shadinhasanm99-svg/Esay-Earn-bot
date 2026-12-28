@@ -1386,8 +1386,7 @@ def preload_caches():
                     rows = _fetch_all_chunked(conn.execute(
                         "SELECT user_id, username, first_name, "
                         "COALESCE(blocked, 0), "
-                        "(SELECT COUNT(*) FROM pending_deletes "
-                        "WHERE delete_at <= strftime('%s','now')), "
+                        "(SELECT COUNT(*) FROM pending_deletes), "
                         "(SELECT MIN(delete_at) FROM pending_deletes) "
                         "FROM users "
                         "ORDER BY joined_at DESC, user_id DESC"))
@@ -5504,9 +5503,7 @@ def _stats_counts():
     try:
         row = conn.execute(
             "SELECT (SELECT COUNT(*) FROM users), "
-            "(SELECT COUNT(*) FROM pending_deletes "
-            "WHERE delete_at <= ?)",
-            (time.time(),),
+            "(SELECT COUNT(*) FROM pending_deletes)"
         ).fetchone()
     except Exception:
         if (_cached_user_count is not None
