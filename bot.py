@@ -5551,7 +5551,7 @@ def _build_stats_text():
         f"👁 মোট ভিউ: {total_views}\n"
         f"📥 মোট ভিডিও ডাউনলোড হয়েছে: {_total_downloads}\n"
         f"💾 সংরক্ষণ: {db_storage_label()}\n"
-        f"🗑 অটো-ডিলিট বাকি (মেয়াদ পেরিয়েছে): {pending_count}টা মেসেজ"
+        f"🗑 অটো-ডিলিটের অপেক্ষায়: {pending_count}টা মেসেজ"
     )
 
 
