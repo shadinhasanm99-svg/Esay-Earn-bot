@@ -1589,23 +1589,63 @@ def _local_user_rows():
         "COALESCE(blocked, 0) FROM users")
 
 
+def _pending_track_user_ids():
+    """track queue-তে জমা (এখনো লেখা হয়নি) user id-গুলো।"""
+    queue = globals().get("_track_queue")
+    if not queue:
+        return []
+    lock = globals().get("_track_queue_lock")
+    try:
+        if lock is not None:
+            with lock:
+                return [item[0] for item in list(queue)]
+        return [item[0] for item in list(queue)]
+    except Exception:
+        return []
+
+
+def _union_user_ids(base_ids):
+    """সব জানা উৎসের user id এক তালিকায়, duplicate বাদে।
+
+    Turso তালিকা + আগের cache + লোকাল queue + মেমরিতে দেখা
+    (_seen_users) + track queue-তে জমা নতুন user — কোনোটাই
+    বাদ যাবে না। আগে export শুধু Turso/cache ধরে চলত, তাই
+    Stats-এ ৯১৮০ দেখালেও /exportusers-এ মেমরি/লোকালের নতুন
+    user বাদ পড়ে ৯১৭৪ আসত।"""
+    out, known = [], set()
+    sources = [base_ids or [], _user_ids_cache or []]
+    try:
+        sources.append([r[0] for r in _local_user_rows()])
+    except Exception:
+        pass
+    sources.append(list(_seen_users.keys()))
+    sources.append(_pending_track_user_ids())
+    for source in sources:
+        for uid in source:
+            try:
+                uid = int(uid)
+            except (TypeError, ValueError):
+                continue
+            if uid > 0 and uid not in known:
+                known.add(uid)
+                out.append(uid)
+    return out
+
+
 def _merge_local_users():
-    """লোকাল queue-র ইউজার cache-এ মেশাও (export/stats/broadcast)।"""
+    """লোকাল queue + মেমরির নতুন ইউজার cache-এ মেশাও
+    (export/stats/broadcast — সব জায়গায় একই হিসাব)।"""
     global _cached_user_count, _user_ids_cache
     try:
         rows = _local_user_rows()
     except Exception:
-        return
-    if not rows:
-        return
+        rows = []
     for uid, username, first_name, blocked in rows:
         _seen_users.setdefault(uid, (username or "", first_name or ""))
         if blocked:
             _blocked_users.add(uid)
     if _user_ids_cache is not None:
-        known = set(_user_ids_cache)
-        _user_ids_cache.extend(
-            r[0] for r in rows if r[0] not in known)
+        _user_ids_cache = _union_user_ids(_user_ids_cache)
         _cached_user_count = len(_user_ids_cache)
 
 
@@ -1727,7 +1767,10 @@ def _populate_user_caches(rows, recent=None):
         _seen_users.setdefault(uid, (username or "", first_name or ""))
         if blocked:
             _blocked_users.add(uid)
-    _user_ids_cache = [row[0] for row in rows]
+    # Refresh-এ আগের cache/মেমরির নতুন user ফেলে দিও না —
+    # Turso তালিকায় না থাকলেও লোকাল/মেমরিতে থাকা user
+    # export/stats থেকে বাদ পড়বে না।
+    _user_ids_cache = _union_user_ids([row[0] for row in rows])
     _merge_local_users()
     _cached_user_count = len(_user_ids_cache)
     _user_ids_cache_at = time.time()
@@ -2340,16 +2383,16 @@ def get_all_user_ids(include_blocked=False):
             ids = list(_user_ids_cache)
         else:
             ids = [row[0] for row in rows]
-            if _user_ids_cache:
-                known = set(ids)
-                ids.extend(u for u in _user_ids_cache
-                           if u not in known)
-            _user_ids_cache = list(ids)
             _user_ids_cache_at = time.time()
-            _cached_user_count = len(ids)
+    # Export/broadcast তালিকা সবসময় union: Turso + cache +
+    # লোকাল queue + মেমরি/track queue-র নতুন user, duplicate
+    # বাদে। Cache-ও এই তালিকাই হবে, তাই Stats-এর হিসাব আর
+    # /exportusers-এর হিসাব সবসময় মিলবে।
+    ids = _union_user_ids(ids)
+    _user_ids_cache = list(ids)
+    _cached_user_count = len(ids)
     _merge_local_users()
-    if _user_ids_cache is not None:
-        ids = list(_user_ids_cache)
+    ids = list(_user_ids_cache)
     if include_blocked:
         return ids
     return [uid for uid in ids if uid not in _blocked_users]
@@ -6521,6 +6564,10 @@ def _stats_counts():
     if (_cached_user_count is not None
             and _last_known_pending_count is not None
             and time.time() - _last_known_pending_at < 15):
+        if _user_ids_cache is not None:
+            # Stats হিসাব = export তালিকার দৈর্ঘ্যই।
+            _merge_local_users()
+            _cached_user_count = len(_user_ids_cache)
         return _cached_user_count, _last_known_pending_count
     prow = _local_rows("SELECT COUNT(*) FROM pending_deletes")
     pending_local = int(prow[0][0]) if prow else 0
