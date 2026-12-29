@@ -2401,6 +2401,9 @@ def get_all_user_ids(include_blocked=False):
 def get_user_count():
     """মোট ইউজার; অজানা হলে None (ভুল 0 নয়)।"""
     global _cached_user_count
+    live = _live_user_count() if "_live_user_count" in globals() else None
+    if live is not None:
+        return live
     if _cached_user_count is not None:
         _merge_local_users()
         return _cached_user_count
@@ -2453,16 +2456,18 @@ def _add_videos_local(items):
             continue
         with _local_lock:
             lc = _local_conn_get()
-            cur = lc.execute(
-                "INSERT INTO videos (file_id, title, views, "
-                "added_at, file_unique_id) VALUES (?, ?, 0, ?, ?)",
-                (file_id, title or "", now, unique or ""))
-            local_id = -int(cur.lastrowid)
+            # ঋণাত্মক id সরাসরি বসাও: আগে positive autoincrement
+            # নিয়ে UPDATE করে ঋণাত্মক করা হতো — কয়েকটা পরেই
+            # id মিলে (UNIQUE conflict) upload আটকে যেত।
+            row = lc.execute(
+                "SELECT MIN(id) FROM videos WHERE id < 0").fetchone()
+            local_id = min(int(row[0]) if row and row[0] else 0, 0) - 1
             if not title:
                 title = f"ভিডিও #{abs(local_id)}"
             lc.execute(
-                "UPDATE videos SET id = ?, title = ? WHERE id = ?",
-                (local_id, title, -local_id))
+                "INSERT INTO videos (id, file_id, title, views, "
+                "added_at, file_unique_id) VALUES (?, ?, ?, 0, ?, ?)",
+                (local_id, file_id, title, now, unique or ""))
             lc.commit()
         if unique:
             seen[unique] = i
@@ -2628,10 +2633,15 @@ def add_videos_batch(items):
             _chunk_missing = _insert_videos_chunk(
                 items, _chunk_todo, now, results)
         except Exception as exc:
-            if not (_turso_write_blocked
-                    or _is_write_blocked_error(exc)):
-                raise
-            _note_write_blocked(exc)
+            # Turso-তে লেখা যেকোনো কারণে ব্যর্থ হলে upload
+            # আটকাবে না — বাকিগুলো লোকাল queue-তে যাবে,
+            # লেখা ফিরলে sync হবে। Confirm-ও আসবে।
+            if _is_write_blocked_error(exc):
+                _note_write_blocked(exc)
+            else:
+                logger.warning(
+                    "add_videos_batch turso failed (%s) — "
+                    "local queue-te dicchi", exc)
             rest = [i for i in todo[_chunk_start:]
                     if results[i] is None]
             local = _add_videos_local([items[i] for i in rest])
@@ -4311,11 +4321,19 @@ def _drop_admin_text_cache():
 
 
 def _admin_text_cached_only(key):
-    """শুধু তাজা cache-ই সাথে সাথে; পুরনো/না থাকলে None —
-    ডাকার জায়গা thread-এ fresh বানাবে। আগের হিসাব আর নয়।"""
+    """Stats সবসময় fresh (সব হিসাব live) — cache-এর লেখা
+    নয়, None ফিরিয়ে thread-এ নতুন বানাও। Users-ও মোট
+    হিসাব বদলালে fresh। বাকি শুধু তাজা cache-ই সাথে সাথে।"""
+    if key == "stats":
+        return None
     with _admin_text_lock:
         hit = _admin_text_cache.get(key)
     if hit and time.time() - hit[0] <= ADMIN_TEXT_FRESH_SECONDS:
+        if key == "users":
+            live = _live_user_count() if "_live_user_count" in globals() else None
+            m = re.search(r"মোট ইউজার: (\d+)", hit[1])
+            if live is not None and m and int(m.group(1)) != live:
+                return None
         return hit[1]
     return None
 
@@ -6556,27 +6574,37 @@ async def _save_upload_batch(batch):
 
 # ---------------- অ্যাডমিন প্যানেল ----------------
 
+def _live_user_count():
+    """মোট user এখনই: export-এর union-ই (Turso cache + লোকাল
+    queue + মেমরি seen + track queue), duplicate বাদে।
+    Cache না থাকলে None — ভুল/আটকে থাকা হিসাব নয়।"""
+    global _cached_user_count, _user_ids_cache
+    if _user_ids_cache is None and not _seen_users:
+        try:
+            if not _local_user_rows():
+                return None
+        except Exception:
+            return None
+    _user_ids_cache = _union_user_ids(_user_ids_cache or [])
+    _merge_local_users()
+    _cached_user_count = len(_user_ids_cache)
+    return _cached_user_count
+
+
 def _stats_counts():
-    """ইউজার + pending সংখ্যা: preload-এর তাজা হিসাব থাকলে
-    query নয়, না হলে একটাই query। অজানা হলে _CacheNotReady।"""
+    """ইউজার + pending সংখ্যা প্রতিবার live: user union থেকে,
+    pending লোকাল ফাইল থেকে সরাসরি। পুরনো cache-এর হিসাব
+    (যেমন ৯১৭৮-এ আটকে থাকা) আর ফেরত যাবে না।
+    অজানা হলে _CacheNotReady।"""
     global _cached_user_count
     global _last_known_pending_count, _last_known_pending_at
-    if (_cached_user_count is not None
-            and _last_known_pending_count is not None
-            and time.time() - _last_known_pending_at < 15):
-        if _user_ids_cache is not None:
-            # Stats হিসাব = export তালিকার দৈর্ঘ্যই।
-            _merge_local_users()
-            _cached_user_count = len(_user_ids_cache)
-        return _cached_user_count, _last_known_pending_count
     prow = _local_rows("SELECT COUNT(*) FROM pending_deletes")
     pending_local = int(prow[0][0]) if prow else 0
-    if _cached_user_count is not None:
-        _merge_local_users()
-        result = (_cached_user_count, pending_local)
-        _last_known_pending_count = result[1]
+    live = _live_user_count()
+    if live is not None:
+        _last_known_pending_count = pending_local
         _last_known_pending_at = time.time()
-        return result
+        return live, pending_local
     conn = db_connect()
     try:
         row = conn.execute(
@@ -6599,8 +6627,19 @@ def _stats_counts():
 
 
 def _build_stats_text():
-    # থ্রেডে চলে: ঠান্ডা video cache সরাসরি ভরো, 0 বসিও না।
-    total_videos, total_views = get_video_stats_sync()
+    # থ্রেডে চলে: সব হিসাব live। Video load ব্যর্থ হলেও শেষ
+    # জানা ভিডিও/ভিউ দিয়ে বাকি সব (user/active/download/
+    # pending) নতুন হিসাবেই দেখাও — পুরনো লেখা আটকে নয়।
+    try:
+        total_videos, total_views = get_video_stats_sync()
+    except Exception as exc:
+        logger.warning("stats video load failed (%s) — "
+                       "last known diye cholche", exc)
+        total_videos, total_views = get_video_stats()
+    if total_videos is None:
+        total_videos = _last_known_video_total
+    if total_views is None:
+        total_views = _last_known_total_views
     if total_videos is None or total_views is None:
         raise _CacheNotReady("videos not loaded")
     total_users, pending_count = _stats_counts()
@@ -6647,7 +6686,27 @@ def live_users_text():
 
 
 def stats_text():
-    return _cached_admin_text("stats", _build_stats_text)
+    # প্রতিবার fresh বানাও: user/active/ভিডিও/ভিউ/download/
+    # pending — সব হিসাব চাপের মুহূর্তের। Cache-এর পুরনো লেখা
+    # (৯১৭৮-এ আটকে থাকা) আর নয়। বানাতে ব্যর্থ হলে শেষ
+    # লেখাটাই, তবে user হিসাব live দিয়ে বদলে।
+    try:
+        value = _build_stats_text()
+    except Exception as exc:
+        logger.warning("stats fresh build failed: %s", exc)
+        with _admin_text_lock:
+            hit = _admin_text_cache.get("stats")
+        if not hit:
+            return STATS_LOADING_TEXT
+        value = hit[1]
+        live = _live_user_count()
+        if live is not None:
+            value = re.sub(r"(👥 মোট ইউজার: )\d+",
+                           rf"\g<1>{live}", value, count=1)
+        return value
+    with _admin_text_lock:
+        _admin_text_cache["stats"] = (time.time(), value)
+    return value
 
 
 def _build_users_text():
@@ -6656,6 +6715,9 @@ def _build_users_text():
     if (_recent_users_cache is not None
             and time.time() - _recent_users_cache_at < 20):
         total, rows = _recent_users_cache
+        live = _live_user_count()
+        if live is not None:
+            total = live
     elif _user_ids_cache is not None:
         # Preload cache থাকলে আবার বড়/ঝুঁকির query নয় —
         # লোকাল মিশিয়ে cache থেকেই মোট + সাম্প্রতিক দাও।
