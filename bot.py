@@ -754,25 +754,135 @@ _videos_load_lock = threading.Lock()
 _ad_links_load_lock = threading.Lock()
 
 
+def _http_fetch_retry(sql, params, label):
+    """HTTP read এক page, ৩ বার চেষ্টা (users pagination-এর মতোই)।"""
+    last_exc = None
+    for attempt in range(3):
+        try:
+            return _turso_http_read(sql, params).fetchall()
+        except Exception as exc:
+            last_exc = exc
+            if attempt < 2:
+                time.sleep(0.5 * (attempt + 1))
+    raise RuntimeError(
+        f"{label} http page failed params={params}: {last_exc}")
+
+
+def _load_paginated_rows(label, page_sql, chunk=1000):
+    """Keyset pagination-এ সব সারি আনো (id > শেষটা, ASC)।
+
+    Videos (৪৩০৮) একটানা বড় query-তে মাঝে মাঝে
+    'turso unreachable' খাচ্ছিল — একবার উঠে আবার ব্যর্থ।
+    Users-এর মতোই ছোট page: Turso থাকলে সরাসরি HTTP read
+    (write-blocked/unreachable হলেও পড়া চলে), প্রতি page
+    ৩ বার চেষ্টা; HTTP না হলে DB কানেকশনে একই pagination।
+    কোনো page ব্যর্থ হলে এরর ওঠে — আংশিক তালিকা cache-এ
+    বসে না, পুরনো cache-ও খালি হয় না।"""
+    chunk = max(100, min(int(chunk or 1000), 2000))
+
+    def _pages(fetch):
+        rows, last_id, page = [], 0, 0
+        while True:
+            page += 1
+            part = [tuple(r) for r in fetch(page_sql, (last_id, chunk))]
+            if not part:
+                break
+            if int(part[-1][0]) <= last_id:
+                raise RuntimeError(
+                    f"{label} pagination: id egocche na "
+                    f"(page={page} last_id={last_id})")
+            rows.extend(part)
+            last_id = int(part[-1][0])
+            if len(part) < chunk:
+                break
+            time.sleep(0)
+        return rows, page
+
+    if TURSO_DATABASE_URL and TURSO_AUTH_TOKEN:
+        try:
+            rows, pages = _pages(
+                lambda sql, params: _http_fetch_retry(sql, params, label))
+            logger.info(
+                "%s paginated load: rows=%s pages=%s source=http",
+                label, len(rows), pages)
+            return rows
+        except Exception as exc:
+            logger.warning(
+                "%s http paginated load failed (%s) — "
+                "db connection-e chesta", label, exc)
+    conn = db_connect()
+    try:
+        rows, pages = _pages(
+            lambda sql, params: conn.execute(sql, params).fetchall())
+    finally:
+        conn.close()
+    if (TURSO_DATABASE_URL and _turso_unreachable
+            and not _turso_write_blocked and not rows):
+        # লোকাল খালি ফাইলের হিসাব আসল নয় — 0 বসিও না।
+        raise _CacheNotReady("turso unreachable")
+    logger.info(
+        "%s paginated load: rows=%s pages=%s source=db",
+        label, len(rows), pages)
+    return rows
+
+
+def _load_videos_paginated(chunk=1000):
+    rows = _load_paginated_rows(
+        "videos",
+        "SELECT id, file_id, title, views, added_at, "
+        "COALESCE(file_unique_id, '') FROM videos "
+        "WHERE id > ? ORDER BY id ASC LIMIT ?",
+        chunk=chunk)
+    rows.reverse()  # cache নতুন→পুরনো (DESC) ক্রমে থাকে
+    return rows
+
+
+def _load_ad_links_paginated(chunk=1000):
+    return _load_paginated_rows(
+        "ad_links",
+        "SELECT id, url FROM ad_links "
+        "WHERE id > ? ORDER BY id ASC LIMIT ?",
+        chunk=chunk)
+
+
 def _load_videos_cache_sync(force=False):
     """ভিডিও cache থ্রেডে সরাসরি ভরো (preload/stats/backup)।
-    একটাই Turso কানেকশন, load lock-এ duplicate query হয় না।
-    Turso unreachable হলে খালি ফলব্যাক ফাইলকে আসল ধরে 0 বসায় না।"""
+    HTTP paginated read; ব্যর্থ হলে পুরনো cache অক্ষত থাকে,
+    খালি ফলব্যাককে আসল ধরে 0 বসে না।"""
     global _videos_cache
     if _videos_cache is not None and not force:
         return _videos_cache
     with _videos_load_lock:
         if _videos_cache is not None and not force:
             return _videos_cache
-        conn = db_connect()
         try:
-            rows = _fetch_all_chunked(conn.execute(
-                "SELECT id, file_id, title, views, added_at, "
-                "COALESCE(file_unique_id, '') FROM videos "
-                "ORDER BY id DESC"))
-        finally:
-            conn.close()
-        if not _db_authoritative():
+            rows = _load_videos_paginated()
+        except Exception as exc:
+            if _videos_cache:
+                logger.warning(
+                    "videos refresh failed (%s) — purono cache-i "
+                    "cholche (%s videos)", exc, len(_videos_cache))
+                return _videos_cache
+            local = _local_video_rows()
+            if local:
+                _videos_cache = local
+                _rebuild_video_index()
+                return _videos_cache
+            raise
+        if not rows and _last_known_video_total:
+            # জানা হিসাব থাকতে খালি ফল আসল নয় — পুরনোটা রাখো।
+            if _videos_cache:
+                logger.warning(
+                    "videos load khali elo (last_known=%s) — "
+                    "purono cache-i cholche", _last_known_video_total)
+                return _videos_cache
+            local = _local_video_rows()
+            if local:
+                _videos_cache = local
+                _rebuild_video_index()
+                return _videos_cache
+            raise _CacheNotReady("turso unreachable")
+        if not _db_authoritative() and not rows:
             local = _local_video_rows()
             if local:
                 _videos_cache = local
@@ -786,20 +896,44 @@ def _load_videos_cache_sync(force=False):
 
 
 def _load_ad_links_cache_sync(force=False):
-    """অ্যাড লিংক cache থ্রেডে সরাসরি ভরো।"""
+    """অ্যাড লিংক cache থ্রেডে সরাসরি ভরো (HTTP paginated;
+    ব্যর্থ হলে পুরনো cache অক্ষত, খালি/0 বসে না)।"""
     global _ad_links_cache, _last_known_ad_link_total
     if _ad_links_cache is not None and not force:
         return _ad_links_cache
     with _ad_links_load_lock:
         if _ad_links_cache is not None and not force:
             return _ad_links_cache
-        conn = db_connect()
         try:
-            rows = _fetch_all_chunked(conn.execute(
-                "SELECT id, url FROM ad_links ORDER BY id"))
-        finally:
-            conn.close()
-        if not _db_authoritative():
+            rows = _load_ad_links_paginated()
+        except Exception as exc:
+            if _ad_links_cache:
+                logger.warning(
+                    "ad_links refresh failed (%s) — purono cache-i "
+                    "cholche (%s links)", exc, len(_ad_links_cache))
+                return _ad_links_cache
+            local = _local_rows(
+                "SELECT id, url FROM ad_links ORDER BY id")
+            if local:
+                _ad_links_cache = local
+                _last_known_ad_link_total = len(local)
+                return _ad_links_cache
+            raise
+        if not rows and _last_known_ad_link_total:
+            if _ad_links_cache:
+                logger.warning(
+                    "ad_links load khali elo (last_known=%s) — "
+                    "purono cache-i cholche",
+                    _last_known_ad_link_total)
+                return _ad_links_cache
+            local = _local_rows(
+                "SELECT id, url FROM ad_links ORDER BY id")
+            if local:
+                _ad_links_cache = local
+                _last_known_ad_link_total = len(local)
+                return _ad_links_cache
+            raise _CacheNotReady("turso unreachable")
+        if not _db_authoritative() and not rows:
             local = _local_rows(
                 "SELECT id, url FROM ad_links ORDER BY id")
             if local:
@@ -6538,6 +6672,9 @@ def users_text():
 
 def admin_videos_text_markup(page=0):
     rows, total = get_videos_page(page)
+    if total == 0 and _last_known_video_total:
+        # জানা হিসাব থাকতে 0 দেখিও না — loading/পুরনো screen।
+        raise _CacheNotReady("videos load hoyni")
     if total == 0:
         return (
             "🎬 এখনো কোনো ভিডিও আপলোড করা হয়নি।\n"
@@ -6584,6 +6721,8 @@ def ad_links_text_markup():
             )
         ]
     ]
+    if not links and _last_known_ad_link_total:
+        raise _CacheNotReady("ad_links load hoyni")
     if not links:
         return (
             "🔗 অ্যাড লিংক ম্যানেজ\n\n"
