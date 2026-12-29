@@ -7080,7 +7080,7 @@ def admin_help_text():
         "নোটিফিকেশন যায় (একসাথে অনেক দিলে ১ মিনিট পর একটাই, "
         "কয়টা ভিডিও লিখে)। চালু/বন্ধ: ⚙️ অ্যাডমিন প্যানেল → "
         "🔔 নতুন ভিডিও নোটিফিকেশন বাটন।\n"
-        "💾 /backup — ভিডিও + অ্যাড লিংকের ব্যাকআপ ফাইল\n"
+        "💾 /backup বা /exportvideos — ভিডিও + অ্যাড লিংকের ব্যাকআপ ফাইল\n"
         "💾 /importvideos — ব্যাকআপ ফাইল থেকে ভিডিও ফিরিয়ে আনো\n"
         "💾 /exportusers — ইউজার লিস্ট ফাইল নাও\n"
         "💾 /importusers — ইউজার লিস্ট ফিরিয়ে আনো"
@@ -7326,16 +7326,29 @@ async def send_backup(bot, chat_id):
     with os.fdopen(fd, "w", encoding="utf-8") as f:
         f.write(backup_text)
     try:
-        with open(tmp_path, "rb") as doc:
-            await bot.send_document(
+        last_exc = None
+        for _attempt in range(3):
+            try:
+                with open(tmp_path, "rb") as doc:
+                    await bot.send_document(
+                        chat_id=chat_id,
+                        document=doc,
+                        filename="video_watch_backup.txt",
+                        caption=(
+                            f"💾 ব্যাকআপ: {total_videos}টা ভিডিও + অ্যাড লিংক।\n"
+                            "ফিরিয়ে আনতে ফাইলটায় রিপ্লাই দিয়ে /importvideos লিখো।"
+                        ),
+                    )
+                last_exc = None
+                break
+            except Exception as exc:
+                last_exc = exc
+                logger.warning("backup send failed: %s", exc)
+                await asyncio.sleep(2)
+        if last_exc is not None:
+            await bot.send_message(
                 chat_id=chat_id,
-                document=doc,
-                filename="video_watch_backup.txt",
-                caption=(
-                    f"💾 ব্যাকআপ: {total_videos}টা ভিডিও + অ্যাড লিংক।\n"
-                    "ফিরিয়ে আনতে ফাইলটায় রিপ্লাই দিয়ে /importvideos লিখো।"
-                ),
-            )
+                text="❌ ব্যাকআপ ফাইল পাঠানো যায়নি — আবার /exportvideos দাও।")
     finally:
         try:
             os.remove(tmp_path)
@@ -8329,6 +8342,7 @@ def main():
     application.add_handler(CommandHandler("setad", _background_handler(cmd_setad)))
     application.add_handler(CommandHandler("videos", _background_handler(cmd_videos)))
     application.add_handler(CommandHandler("backup", _background_handler(cmd_backup)))
+    application.add_handler(CommandHandler("exportvideos", _background_handler(cmd_backup)))
     application.add_handler(CommandHandler("importvideos", _background_handler(cmd_importvideos)))
     application.add_handler(CallbackQueryHandler(_timed("callback", handle_callback)))
     # অ্যাডমিনের ভিডিও আপলোড (সরাসরি ভিডিও বা ফাইল হিসেবে পাঠানো ভিডিও)।
