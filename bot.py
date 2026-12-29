@@ -1475,6 +1475,135 @@ def _merge_local_users():
         _cached_user_count = len(_user_ids_cache)
 
 
+def _users_page_sql(with_blocked, ids_only=False):
+    cols = "user_id" if ids_only else (
+        "user_id, username, first_name, "
+        + ("COALESCE(blocked, 0)" if with_blocked else "0"))
+    return (f"SELECT {cols} FROM users "
+            "WHERE user_id > ? ORDER BY user_id ASC LIMIT ?")
+
+
+def _load_users_paginated(ids_only=False, chunk=1000):
+    """সব user keyset-pagination-এ আনো (user_id > শেষটা)।
+
+    একটানা ৯,১৭৩ সারির এক query HTTP read-এ ব্যর্থ হচ্ছিল
+    (preload users failed, অথচ videos/ad_links উঠেছিল), আর
+    ব্যর্থতা লোকাল খালি ফাইলে নেমে 'turso unreachable' বলে
+    আসল কারণ ঢেকে দিচ্ছিল। এখন ছোট ছোট page: Turso থাকলে
+    সরাসরি HTTP read (write-blocked/unreachable হলেও পড়া
+    চলে), প্রতি page ৩ বার চেষ্টা; HTTP না হলে DB কানেকশনে
+    একই pagination। কোনো page ব্যর্থ হলে কোন page-এ থামল
+    সেটাসহ এরর ওঠে — আংশিক তালিকা cache-এ বসে না।"""
+    chunk = max(100, min(int(chunk or 1000), 2000))
+    use_http = bool(TURSO_DATABASE_URL and TURSO_AUTH_TOKEN)
+
+    def _pages(fetch):
+        rows, last_id, with_blocked, page = [], -1, True, 0
+        while True:
+            page += 1
+            try:
+                part = fetch(_users_page_sql(with_blocked, ids_only),
+                             (last_id, chunk))
+            except Exception:
+                if with_blocked and not ids_only and page == 1:
+                    with_blocked = False
+                    part = fetch(
+                        _users_page_sql(False, ids_only),
+                        (last_id, chunk))
+                else:
+                    raise
+            part = [tuple(r) for r in part]
+            if not part:
+                break
+            if int(part[-1][0]) <= last_id:
+                raise RuntimeError(
+                    "users pagination: id egocche na "
+                    f"(page={page} last_id={last_id})")
+            rows.extend(part)
+            last_id = int(part[-1][0])
+            if len(part) < chunk:
+                break
+            time.sleep(0)
+        return rows, page
+
+    if use_http:
+        def _http_fetch(sql, params):
+            last_exc = None
+            for attempt in range(3):
+                try:
+                    return _turso_http_read(sql, params).fetchall()
+                except Exception as exc:
+                    last_exc = exc
+                    if attempt < 2:
+                        time.sleep(0.5 * (attempt + 1))
+            raise RuntimeError(
+                f"users http page failed params={params}: {last_exc}")
+        try:
+            rows, pages = _pages(_http_fetch)
+            logger.info(
+                "users paginated load: rows=%s pages=%s source=http",
+                len(rows), pages)
+            return rows
+        except Exception as exc:
+            logger.warning(
+                "users http paginated load failed (%s) — "
+                "db connection-e chesta", exc)
+    conn = db_connect()
+    try:
+        rows, pages = _pages(
+            lambda sql, params: conn.execute(sql, params).fetchall())
+    finally:
+        conn.close()
+    if (TURSO_DATABASE_URL and _turso_unreachable
+            and not _turso_write_blocked and not rows):
+        # লোকাল খালি ফাইলের হিসাব আসল নয় — 0 বসিও না।
+        raise _CacheNotReady("turso unreachable")
+    logger.info(
+        "users paginated load: rows=%s pages=%s source=db",
+        len(rows), pages)
+    return rows
+
+
+def _load_recent_users(limit=20):
+    """সাম্প্রতিক user ছোট query-তে; না হলে None (caller
+    paginated তালিকার শেষ থেকে নেবে)।"""
+    sql = ("SELECT user_id, username, first_name FROM users "
+           "ORDER BY joined_at DESC, user_id DESC LIMIT ?")
+    try:
+        if TURSO_DATABASE_URL and TURSO_AUTH_TOKEN:
+            return [tuple(r) for r in
+                    _turso_http_read(sql, (limit,)).fetchall()]
+        conn = db_connect()
+        try:
+            return [tuple(r) for r in
+                    conn.execute(sql, (limit,)).fetchall()]
+        finally:
+            conn.close()
+    except Exception as exc:
+        logger.warning("recent users load failed: %s", exc)
+        return None
+
+
+def _populate_user_caches(rows, recent=None):
+    """Paginated user rows cache-এ বসাও + লোকাল queue মেশাও।
+    rows: (user_id, username, first_name, blocked) ASC।"""
+    global _cached_user_count, _user_ids_cache, _user_ids_cache_at
+    global _recent_users_cache, _recent_users_cache_at
+    for uid, username, first_name, blocked in rows:
+        _seen_users.setdefault(uid, (username or "", first_name or ""))
+        if blocked:
+            _blocked_users.add(uid)
+    _user_ids_cache = [row[0] for row in rows]
+    _merge_local_users()
+    _cached_user_count = len(_user_ids_cache)
+    _user_ids_cache_at = time.time()
+    if not recent:
+        recent = [(r[0], r[1], r[2]) for r in rows[-20:]][::-1]
+    _recent_users_cache = (_cached_user_count, list(recent[:20]))
+    _recent_users_cache_at = time.time()
+    return _cached_user_count
+
+
 def _migrate_local_tables():
     """Turso-র pending_deletes + শেষ broadcast refs একবার লোকালে
     আনো, যাতে অটো-ডিলিট/শেষ broadcast মোছা আগের মতোই চলে।"""
@@ -2010,55 +2139,23 @@ def preload_caches():
         except Exception:
             pass
         try:
-            conn = db_connect()
-            try:
-                try:
-                    rows = _fetch_all_chunked(conn.execute(
-                        "SELECT user_id, username, first_name, "
-                        "COALESCE(blocked, 0), 0, NULL "
-                        "FROM users "
-                        "ORDER BY joined_at DESC, user_id DESC"))
-                except Exception:
-                    rows = [
-                        (*row, 0, None, None)
-                        for row in _fetch_all_chunked(conn.execute(
-                            "SELECT user_id, username, first_name "
-                            "FROM users "
-                            "ORDER BY joined_at DESC, user_id DESC"))
-                    ]
-            finally:
-                conn.close()
-            if not _db_authoritative():
+            # একটানা বড় query নয় — keyset page ধরে ধরে আনো,
+            # write-blocked থাকলেও HTTP read-এ পড়া আসে।
+            rows = _load_users_paginated()
+            if (not rows and TURSO_DATABASE_URL
+                    and not _db_authoritative()):
                 local = _local_user_rows()
                 if not local:
                     raise _CacheNotReady("turso unreachable")
-                rows = [(r[0], r[1], r[2], r[3], 0, None)
-                        for r in local]
-            for uid, username, first_name, blocked, _pc, _nd in rows:
-                _seen_users.setdefault(
-                    uid, (username or "", first_name or ""))
-                if blocked:
-                    _blocked_users.add(uid)
-            _user_ids_cache = [row[0] for row in rows]
-            _merge_local_users()
-            users_loaded = len(_user_ids_cache)
-            _cached_user_count = users_loaded
-            _user_ids_cache_at = time.time()
-            _recent_users_cache = (
-                users_loaded,
-                [(r[0], r[1], r[2]) for r in rows[:20]])
+                rows = [tuple(r) for r in local]
+            users_loaded = _populate_user_caches(
+                rows, recent=_load_recent_users())
             _prow = _local_rows(
                 "SELECT COUNT(*), MIN(delete_at) FROM pending_deletes")
             if _prow:
                 _last_known_pending_count = int(_prow[0][0] or 0)
                 _last_known_pending_at = time.time()
                 _next_pending_due = _prow[0][1]
-                _next_pending_due_known = True
-            _recent_users_cache_at = time.time()
-            if rows:
-                _last_known_pending_count = int(rows[0][4] or 0)
-                _last_known_pending_at = time.time()
-                _next_pending_due = rows[0][5]
                 _next_pending_due_known = True
         except Exception as exc:
             logger.warning("preload users failed: %s", exc)
@@ -2096,15 +2193,16 @@ def get_all_user_ids(include_blocked=False):
             and time.time() - _user_ids_cache_at < 300):
         ids = list(_user_ids_cache)
     else:
-        conn = db_connect()
         try:
-            rows = _fetch_all_chunked(conn.execute(
-                "SELECT user_id FROM users ORDER BY user_id"))
-        finally:
-            conn.close()
-        if not _db_authoritative():
+            rows = _load_users_paginated(ids_only=True, chunk=2000)
+        except Exception as exc:
             if _user_ids_cache is None:
-                raise _CacheNotReady("turso unreachable")
+                raise
+            # Refresh ব্যর্থ হলেও আগের cache + লোকাল দিয়েই
+            # export/broadcast চলবে, খালি/এরর নয়।
+            logger.warning(
+                "user ids refresh failed (%s) — cache thekei dicchi",
+                exc)
             ids = list(_user_ids_cache)
         else:
             ids = [row[0] for row in rows]
@@ -2127,30 +2225,29 @@ def get_user_count():
     """মোট ইউজার; অজানা হলে None (ভুল 0 নয়)।"""
     global _cached_user_count
     if _cached_user_count is not None:
+        _merge_local_users()
         return _cached_user_count
-    conn = db_connect()
-    try:
-        row = conn.execute("SELECT COUNT(*) FROM users").fetchone()
-    finally:
-        conn.close()
-    _cached_user_count = int(row[0]) if row else 0
-    _merge_local_users()
-    return _cached_user_count
+    # Count একা নিলে লোকাল queue-র নতুন user বাদ পড়তে পারে
+    # (overlap জানা নেই) — paginated তালিকাই cache ভরে দাও।
+    rows = _load_users_paginated()
+    return _populate_user_caches(rows, recent=_load_recent_users())
 
 
 def get_recent_users(limit=20):
     if (_recent_users_cache is not None
             and time.time() - _recent_users_cache_at < 20):
         return list(_recent_users_cache[1][:limit])
-    conn = db_connect()
-    try:
-        return conn.execute(
-            "SELECT user_id, username, first_name FROM users "
-            "ORDER BY joined_at DESC, user_id DESC LIMIT ?",
-            (limit,),
-        ).fetchall()
-    finally:
-        conn.close()
+    rows = _load_recent_users(limit)
+    if rows is not None:
+        return rows
+    if _recent_users_cache is not None:
+        return list(_recent_users_cache[1][:limit])
+    if _user_ids_cache is not None:
+        return [
+            (uid, _seen_users.get(uid, ("", ""))[0],
+             _seen_users.get(uid, ("", ""))[1])
+            for uid in _user_ids_cache[-limit:]][::-1]
+    return []
 
 
 # ---------------- ভিডিও ও সেটিংস (ভিডিও দেখার ফিচার) ----------------
@@ -6378,6 +6475,21 @@ def _build_users_text():
     if (_recent_users_cache is not None
             and time.time() - _recent_users_cache_at < 20):
         total, rows = _recent_users_cache
+    elif _user_ids_cache is not None:
+        # Preload cache থাকলে আবার বড়/ঝুঁকির query নয় —
+        # লোকাল মিশিয়ে cache থেকেই মোট + সাম্প্রতিক দাও।
+        _merge_local_users()
+        total = len(_user_ids_cache)
+        _cached_user_count = total
+        if _recent_users_cache is not None:
+            rows = list(_recent_users_cache[1][:20])
+        else:
+            rows = [
+                (uid, _seen_users.get(uid, ("", ""))[0],
+                 _seen_users.get(uid, ("", ""))[1])
+                for uid in _user_ids_cache[-20:]][::-1]
+        _recent_users_cache = (total, rows)
+        _recent_users_cache_at = time.time()
     else:
         conn = db_connect()
         try:
