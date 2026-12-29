@@ -660,7 +660,11 @@ class _CacheNotReady(Exception):
 
 
 def _db_authoritative():
-    """Turso সেট করা থাকলে ফলব্যাক ফাইলের (খালি) হিসাব আসল নয়।"""
+    """Turso সেট করা থাকলে ফলব্যাক ফাইলের (খালি) হিসাব আসল নয়।
+    Write-blocked (quota) হলে পড়া Turso থেকেই আসে (HTTP read
+    পথে), তাই তখনও Turso-ই আসল — লোকাল খালি ফাইল নয়।"""
+    if _turso_write_blocked:
+        return True
     return not (TURSO_DATABASE_URL and libsql is not None
                 and _turso_unreachable)
 
@@ -842,6 +846,11 @@ def _open_connection():
             conn.execute("SELECT 1").fetchone()
             return conn, True
         except Exception as exc:
+            if _is_write_blocked_error(exc):
+                # লেখা বন্ধ, কিন্তু Turso আছে — unreachable ধরে
+                # খালি লোকাল ফাইলে নামা যাবে না; পড়া HTTP পথে।
+                _note_write_blocked(exc)
+                return conn, True
             _turso_unreachable = True
             _turso_unreachable_at = time.time()
             logger.warning("Turso-te jawa jayni (%s) — apatoto file-e cholche", exc)
@@ -973,6 +982,12 @@ def _slot_conn(slot):
             )
             conn.execute("SELECT 1").fetchone()
         except Exception as exc:
+            if _is_write_blocked_error(exc):
+                _note_write_blocked(exc)
+                _turso_unreachable = False
+                _drop_slot_conn(slot)
+                slot["conn"], slot["is_turso"] = conn, True
+                return slot["conn"]
             _turso_unreachable = True
             _turso_unreachable_at = time.time()
             logger.warning("Turso ekhono asheni (%s) — file-ei cholche", exc)
@@ -1015,6 +1030,15 @@ def _run_db_on_slot(slot, method, sql, params):
     global _turso_unreachable, _turso_unreachable_at
     if _is_local_routed_sql(sql):
         return _local_execute(sql, params)
+    # পড়া আর লেখা আলাদা পথ: write-blocked/unreachable অবস্থায়
+    # SELECT libsql-এ না পাঠিয়ে HTTP read দিয়ে আনো — preload
+    # যেন খালি লোকাল ফাইলে নেমে 0 না দেখায়।
+    if (_is_read_sql(sql) and TURSO_DATABASE_URL
+            and (_turso_write_blocked or _turso_unreachable)):
+        try:
+            return _turso_http_read(sql, params)
+        except Exception as exc:
+            logger.warning("turso http read failed: %s", exc)
     conn = _slot_conn(slot)
     # অনেকক্ষণ idle থাকলে Turso কানেকশন মরে থাকতে পারে —
     # প্রথম আসল query-তেই ঝুলে না থেকে আগে ছোট্ট SELECT 1
@@ -1056,9 +1080,18 @@ def _run_db_on_slot(slot, method, sql, params):
                     ("INSERT", "UPDATE", "DELETE", "REPLACE",
                      "CREATE", "ALTER", "DROP")):
                 return _local_execute(sql, params)
+            if _is_read_sql(sql):
+                # libsql SELECT write-blocked খেলেও পড়া HTTP দিয়ে।
+                return _turso_http_read(sql, params)
             raise
         if not slot["is_turso"] or _is_sql_error(exc):
             raise
+        if _is_read_sql(sql) and TURSO_DATABASE_URL:
+            try:
+                return _turso_http_read(sql, params)
+            except Exception as exc_http:
+                logger.warning(
+                    "turso http read failed: %s", exc_http)
         logger.warning("Turso connection hariye geche (%s) — abar connect korchi", exc)
         _drop_slot_conn(slot)
         try:
@@ -1225,6 +1258,101 @@ def _note_write_blocked(exc):
             "Turso write blocked (%s) — local queue-te cholche", exc)
     _turso_write_blocked = True
     _turso_write_blocked_at = time.time()
+
+
+class _HttpCursor:
+    """Turso HTTP read-এর ফল — sqlite cursor-এর মতোই ব্যবহার।"""
+
+    def __init__(self, rows):
+        self._rows = [tuple(r) for r in rows]
+        self._pos = 0
+        self.lastrowid = None
+        self.rowcount = len(self._rows)
+
+    def fetchone(self):
+        if self._pos >= len(self._rows):
+            return None
+        row = self._rows[self._pos]
+        self._pos += 1
+        return row
+
+    def fetchmany(self, n=1):
+        part = self._rows[self._pos:self._pos + n]
+        self._pos += len(part)
+        return part
+
+    def fetchall(self):
+        part = self._rows[self._pos:]
+        self._pos = len(self._rows)
+        return part
+
+
+def _turso_http_read(sql, params=None):
+    """Turso থেকে শুধু পড়ো HTTP pipeline দিয়ে।
+
+    Quota write-block-এ libsql কানেকশনের SELECT-ও write-blocked
+    এরর দেয় (transaction খুলতে গিয়ে), অথচ dashboard-এ পড়া
+    যায়। HTTP execute আলাদা পথ — লেখা বন্ধ থাকলেও preload/
+    cache-এর পড়া (users/videos/ad_links/settings) এখান দিয়ে
+    আসবে। লেখা কখনো এই পথে যাবে না।"""
+    url = (TURSO_DATABASE_URL or "").strip()
+    if not url or not TURSO_AUTH_TOKEN:
+        raise RuntimeError("turso http read: url/token nei")
+    if url.startswith("libsql://"):
+        url = "https://" + url[len("libsql://"):]
+    elif url.startswith("wss://"):
+        url = "https://" + url[len("wss://"):]
+    elif url.startswith("ws://"):
+        url = "http://" + url[len("ws://"):]
+    url = url.rstrip("/") + "/v2/pipeline"
+    args = []
+    for v in (params or ()):
+        if v is None:
+            args.append({"type": "null"})
+        elif isinstance(v, bool):
+            args.append({"type": "integer", "value": str(int(v))})
+        elif isinstance(v, int):
+            args.append({"type": "integer", "value": str(v)})
+        elif isinstance(v, float):
+            args.append({"type": "float", "value": v})
+        else:
+            args.append({"type": "text", "value": str(v)})
+    body = json.dumps({"requests": [
+        {"type": "execute",
+         "stmt": {"sql": str(sql), "args": args}},
+        {"type": "close"}]}).encode()
+    req = urllib.request.Request(
+        url, data=body, method="POST",
+        headers={"Authorization": "Bearer " + TURSO_AUTH_TOKEN,
+                 "Content-Type": "application/json"})
+    with urllib.request.urlopen(req, timeout=60) as resp:
+        data = json.loads(resp.read().decode())
+    result = (data.get("results") or [{}])[0]
+    if result.get("type") == "error":
+        raise RuntimeError(
+            "turso http read: %s" % (result.get("error") or result))
+    rows = []
+    for row in ((result.get("response") or {}).get("result") or {}
+                ).get("rows") or []:
+        vals = []
+        for cell in row:
+            t = cell.get("type")
+            v = cell.get("value")
+            if t == "null":
+                vals.append(None)
+            elif t == "integer":
+                vals.append(int(v))
+            elif t == "float":
+                vals.append(float(v))
+            else:
+                vals.append(v)
+        rows.append(tuple(vals))
+    return _HttpCursor(rows)
+
+
+def _is_read_sql(sql):
+    return str(sql).lstrip().upper().startswith(
+        ("SELECT", "PRAGMA", "WITH"))
 
 
 def _local_conn_get():
@@ -1670,7 +1798,7 @@ def _schema_ready(conn):
 def init_db():
     conn = db_connect()
     try:
-        if not _schema_ready(conn):
+        if not _turso_write_blocked and not _schema_ready(conn):
             conn.execute(
                 "CREATE TABLE IF NOT EXISTS users ("
                 "user_id INTEGER PRIMARY KEY, "
@@ -1727,7 +1855,7 @@ def init_db():
                 conn.execute(
                     "DELETE FROM settings WHERE key = 'ad_link'")
                 conn.commit()
-            if 'ad_seeded' not in found:
+            if 'ad_seeded' not in found and not _turso_write_blocked:
                 now = datetime.now().isoformat(timespec="seconds")
                 marks = ",".join("(?, ?)" for _ in SEED_AD_LINKS)
                 flat = [v for url in SEED_AD_LINKS for v in (url, now)]
