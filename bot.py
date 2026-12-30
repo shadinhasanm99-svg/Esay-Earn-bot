@@ -1655,6 +1655,191 @@ def _merge_local_users():
         _cached_user_count = len(_user_ids_cache)
 
 
+def _seed_import():
+    """bot.py-র পাশে seed_users.txt / seed_videos.txt থাকলে
+    startup-এ (preload cache ভরার পরে) সেগুলো local queue-তে
+    যোগ করো — Telegram-এ /importusers /importvideos না দিয়েই,
+    GitHub/Railway deploy-এর সাথেই ফাইল দুটো গেলে বট নিজেই
+    তুলে নেবে। Cache/local-এ আগে থেকেই থাকা user/video/ad
+    link আবার ঢোকে না (file_unique_id/file_id/url দিয়ে
+    dedupe), তাই প্রতি restart-এ চালালেও duplicate হয় না;
+    Turso লেখা ফিরলে local queue sync-এ এগুলো Turso-তে
+    উঠবে, তার পরের restart-এ cache-এই থাকায় নতুন করে
+    কিছু ঢুকবে না। Cache লোড ব্যর্থ হলে (Turso unreachable)
+    পুরো seed-ই local থেকে চলবে। সাবধান: seed ফাইল
+    bundled থাকা অবস্থায় admin কোনো seed video/user/ad
+    link মুছলে পরের restart-এ সেটা ফিরে আসবে — sync হয়ে
+    গেলে seed ফাইল দুটো repo থেকে সরিয়ে দিলেই বন্ধ।"""
+    global _videos_cache, _ad_links_cache
+    global _user_ids_cache, _cached_user_count, _user_ids_cache_at
+    global _last_known_ad_link_total
+    seed_dir = os.path.dirname(os.path.abspath(__file__))
+    result = {"users_new": 0, "videos_new": 0, "ad_links_new": 0,
+              "users_seed": 0, "videos_seed": 0}
+    # ---- ইউজার ----
+    users_path = os.path.join(seed_dir, "seed_users.txt")
+    if os.path.exists(users_path):
+        try:
+            with open(users_path, "r", encoding="utf-8",
+                      errors="ignore") as f:
+                seed_ids = list(dict.fromkeys(
+                    int(line) for line in
+                    (ln.strip() for ln in f) if line.isdigit()
+                    and int(line) > 0))
+            result["users_seed"] = len(seed_ids)
+            known = set(_user_ids_cache or [])
+            known.update(r[0] for r in _local_user_rows())
+            known.update(_seen_users.keys())
+            new_ids = [uid for uid in seed_ids if uid not in known]
+            if new_ids:
+                with _local_lock:
+                    lc = _local_conn_get()
+                    lc.executemany(
+                        "INSERT OR IGNORE INTO users (user_id) "
+                        "VALUES (?)", [(uid,) for uid in new_ids])
+                    lc.commit()
+            for uid in seed_ids:
+                _seen_users.setdefault(uid, ("", ""))
+            if _user_ids_cache is None:
+                _user_ids_cache = _union_user_ids(seed_ids)
+                _cached_user_count = len(_user_ids_cache)
+                _user_ids_cache_at = time.time()
+            _merge_local_users()
+            result["users_new"] = len(new_ids)
+        except Exception as exc:
+            logger.warning("seed users import failed: %s", exc)
+    # ---- ভিডিও + অ্যাড লিংক ----
+    videos_path = os.path.join(seed_dir, "seed_videos.txt")
+    if os.path.exists(videos_path):
+        try:
+            with open(videos_path, "r", encoding="utf-8",
+                      errors="ignore") as f:
+                content = f.read()
+            json_text = "\n".join(
+                line for line in content.splitlines()
+                if not line.lstrip().startswith("#")).strip()
+            data = json.loads(json_text)
+            items = data.get("videos") or []
+            result["videos_seed"] = len(items)
+            have_unique, have_file = set(), set()
+            for row in list(_videos_cache or []):
+                have_file.add(row[1])
+                if len(row) > 5 and row[5]:
+                    have_unique.add(row[5])
+            for row in _local_video_rows():
+                have_file.add(row[1])
+                if row[5]:
+                    have_unique.add(row[5])
+            missing = []
+            for item in items:
+                file_id = (item.get("file_id") or "").strip()
+                unique = (item.get("file_unique_id") or "").strip()
+                if (not file_id or file_id in have_file
+                        or (unique and unique in have_unique)):
+                    continue
+                have_file.add(file_id)
+                if unique:
+                    have_unique.add(unique)
+                try:
+                    views = int(item.get("views") or 0)
+                except (TypeError, ValueError):
+                    views = 0
+                missing.append((
+                    file_id, (item.get("title") or "")[:200], views,
+                    item.get("added_at") or "", unique))
+            if missing:
+                # ফাইলে নতুন আগে; local ঋণাত্মক id এমনভাবে দাও
+                # যাতে merge-এ (id ASC) নতুন আগে আসে আর sync-এ
+                # (id DESC) পুরনো আগে Turso-তে ওঠে।
+                with _local_lock:
+                    lc = _local_conn_get()
+                    row = lc.execute(
+                        "SELECT MIN(id) FROM videos "
+                        "WHERE id < 0").fetchone()
+                    next_id = min(
+                        int(row[0]) if row and row[0] else 0, 0)
+                    rows = []
+                    for file_id, title, views, added_at, unique \
+                            in reversed(missing):
+                        next_id -= 1
+                        rows.append((next_id, file_id, title, views,
+                                     added_at, unique))
+                    lc.executemany(
+                        "INSERT INTO videos (id, file_id, title, "
+                        "views, added_at, file_unique_id) "
+                        "VALUES (?, ?, ?, ?, ?, ?)", rows)
+                    lc.commit()
+            if _videos_cache is None:
+                _videos_cache = _local_video_rows()
+                _rebuild_video_index()
+            else:
+                _merge_local_videos()
+            result["videos_new"] = len(missing)
+            # অ্যাড লিংক
+            urls = list(data.get("ad_links") or [])
+            old_link = ((data.get("settings") or {})
+                        .get("ad_link") or "").strip()
+            if old_link:
+                urls.append(old_link)
+            have_urls = {r[1] for r in (_ad_links_cache or [])}
+            have_urls.update(r[1] for r in _local_rows(
+                "SELECT id, url FROM ad_links"))
+            new_urls = []
+            for url in urls:
+                url = (url or "").strip()
+                if url and url not in have_urls:
+                    have_urls.add(url)
+                    new_urls.append(url)
+            if new_urls:
+                now = datetime.now().isoformat(timespec="seconds")
+                with _local_lock:
+                    lc = _local_conn_get()
+                    row = lc.execute(
+                        "SELECT MIN(id) FROM ad_links "
+                        "WHERE id < 0").fetchone()
+                    next_id = min(
+                        int(row[0]) if row and row[0] else 0, 0)
+                    rows = []
+                    for url in reversed(new_urls):
+                        next_id -= 1
+                        rows.append((next_id, url, now))
+                    lc.executemany(
+                        "INSERT INTO ad_links (id, url, added_at) "
+                        "VALUES (?, ?, ?)", rows)
+                    lc.commit()
+            if _ad_links_cache is None:
+                # Cache লোড ব্যর্থ হলেও local/seed লিংকেই চলবে।
+                _ad_links_cache = _local_rows(
+                    "SELECT id, url FROM ad_links ORDER BY id")
+                _last_known_ad_link_total = len(_ad_links_cache)
+            elif new_urls:
+                have_cache = {r[1] for r in _ad_links_cache}
+                _ad_links_cache.extend(
+                    r for r in _local_rows(
+                        "SELECT id, url FROM ad_links ORDER BY id")
+                    if r[1] not in have_cache)
+                _last_known_ad_link_total = len(_ad_links_cache)
+            result["ad_links_new"] = len(new_urls)
+        except Exception as exc:
+            logger.warning("seed videos import failed: %s", exc)
+    if result["users_seed"] or result["videos_seed"]:
+        logger.info(
+            "seed import: users_new=%s users_total=%s "
+            "videos_new=%s videos_total=%s ad_links_new=%s "
+            "ad_links_total=%s (seed file: users=%s videos=%s)",
+            result["users_new"],
+            len(_user_ids_cache) if _user_ids_cache is not None
+            else "?",
+            result["videos_new"],
+            len(_videos_cache) if _videos_cache is not None
+            else "?",
+            result["ad_links_new"],
+            len(_ad_links_cache) if _ad_links_cache is not None
+            else "?",
+            result["users_seed"], result["videos_seed"])
+    return result
+
+
 def _users_page_sql(with_blocked, ids_only=False):
     cols = "user_id" if ids_only else (
         "user_id, username, first_name, "
@@ -2403,6 +2588,15 @@ def preload_caches():
                 _next_pending_due_known = True
         except Exception as exc:
             logger.warning("preload users failed: %s", exc)
+        # Seed ফাইল bundled থাকলে cache-এর সাথে মিলিয়ে
+        # local queue-তে তোলো (duplicate নয়) — stats prime-এর
+        # আগেই, যাতে প্রথম হিসাবেই seed ধরা থাকে।
+        try:
+            _seed_import()
+            if _user_ids_cache is not None:
+                users_loaded = len(_user_ids_cache)
+        except Exception as exc:
+            logger.warning("seed import failed: %s", exc)
         # Stats/Users startup-এই ভরো — প্রথম চাপেই আসল হিসাব।
         fn = globals().get("_prime_admin_text_cache")
         if fn is not None:
