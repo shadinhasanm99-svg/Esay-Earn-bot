@@ -1610,6 +1610,26 @@ def _pending_track_user_ids():
         return []
 
 
+_seed_user_ids_cache = None
+
+
+def _seed_user_ids():
+    global _seed_user_ids_cache
+    if _seed_user_ids_cache is not None:
+        return _seed_user_ids_cache
+    ids = []
+    try:
+        path = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                            "seed_users.txt")
+        with open(path, encoding="utf-8", errors="ignore") as f:
+            ids = [int(ln) for ln in (x.strip() for x in f)
+                   if ln.isdigit() and int(ln) > 0]
+    except Exception:
+        ids = []
+    _seed_user_ids_cache = ids
+    return ids
+
+
 def _union_user_ids(base_ids):
     """সব জানা উৎসের user id এক তালিকায়, duplicate বাদে।
 
@@ -1626,6 +1646,7 @@ def _union_user_ids(base_ids):
         pass
     sources.append(list(_seen_users.keys()))
     sources.append(_pending_track_user_ids())
+    sources.append(_seed_user_ids())
     for source in sources:
         for uid in source:
             try:
@@ -2654,9 +2675,11 @@ def get_all_user_ids(include_blocked=False):
     _cached_user_count = len(ids)
     _merge_local_users()
     ids = list(_user_ids_cache)
-    if include_blocked:
-        return ids
-    return [uid for uid in ids if uid not in _blocked_users]
+    # সব জায়গায় একই হিসাব: Stats/broadcast/export/notify —
+    # blocked বাদ দিলে broadcast-এ Stats-এর চেয়ে কম দেখাত
+    # (10096 বনাম 9173)। পুরো union তালিকাই ফেরত দাও;
+    # blocked-দের পাঠানো ব্যর্থ হিসেবে গোনা হবে।
+    return ids
 
 
 def get_user_count():
@@ -8216,10 +8239,9 @@ async def _admin_callback_work(update, context, data, chat_id):
                 ),
             )
         elif action == "newvideonotify":
-            total = _cached_user_count
-            if total is None:
-                total = await asyncio.to_thread(get_user_count)
-            if total is None:
+            try:
+                total = len(await asyncio.to_thread(get_all_user_ids))
+            except Exception:
                 total = "লোড হচ্ছে"
             await _edit_quiet(
                 query,
