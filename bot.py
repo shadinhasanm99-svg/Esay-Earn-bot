@@ -150,7 +150,7 @@ try:
 except ImportError:  # Turso না থাকলে আগের মতো SQLite ফাইলে চলবে
     libsql = None
 
-from flask import Flask
+from flask import Flask, Response, jsonify, request
 from telegram import (
     InlineKeyboardButton,
     InlineKeyboardMarkup,
@@ -432,6 +432,9 @@ SEED_AD_LINKS = [
 
 
 OFFICIAL_CHANNEL_DEFAULT = "https://t.me/monikavaiilar"
+WEBSITE_URL = os.environ.get(
+    "WEBSITE_URL",
+    "https://esay-earn-bot-production.up.railway.app/hub")
 
 def official_channel_link():
     try:
@@ -451,7 +454,7 @@ def main_menu(user_id):
     if markup is None:
         rows = [
             [KeyboardButton("🎬 ভিডিও দেখুন"),
-             KeyboardButton("📢 অফিসিয়াল Channel")],
+             KeyboardButton("🌐 Website")],
             [KeyboardButton("📥 ভিডিও ডাউনলোড")],
         ]
         if admin:
@@ -4143,6 +4146,412 @@ async def download_and_send_video(update, context, url):
                 shutil.rmtree(tmpdir, ignore_errors=True)
 
 
+# ---------------- BD Viral Hub website (2026-12-31) ----------------
+# Same Flask server, same video union/cache as the bot: a video
+# saved in the bot appears here automatically, no second upload.
+# Website-only edits live in the local DB (temp filesystem), so
+# they can be lost on restart/redeploy; bot videos/users are
+# never deleted or changed by website actions.
+
+import hashlib as _hashlib
+import hmac as _hmac
+import urllib.parse as _urlparse
+
+_hub_file_path_cache = {}
+_hub_file_path_lock = threading.Lock()
+
+
+def _hub_tables():
+    _local_execute(
+        "CREATE TABLE IF NOT EXISTS hub_overrides ("
+        "vkey TEXT PRIMARY KEY, title TEXT, hidden INTEGER NOT NULL DEFAULT 0)")
+    _local_execute(
+        "CREATE TABLE IF NOT EXISTS hub_videos ("
+        "id INTEGER PRIMARY KEY AUTOINCREMENT, title TEXT, url TEXT, "
+        "file_id TEXT, hidden INTEGER NOT NULL DEFAULT 0, added_at TEXT)")
+
+
+def _hub_key(row):
+    unique = row[5] if len(row) > 5 else ""
+    return unique or ("id:%s" % row[0])
+
+
+def _hub_items(include_hidden=False):
+    """Website video list, newest first, from the bot union."""
+    try:
+        rows = get_all_videos()
+    except Exception as exc:
+        logger.warning("hub videos load failed: %s", exc)
+        rows = list(_videos_cache or [])
+    try:
+        _hub_tables()
+        overrides = {r[0]: r for r in _local_rows(
+            "SELECT vkey, title, hidden FROM hub_overrides")}
+        extra = _local_rows(
+            "SELECT id, title, url, file_id, hidden, added_at "
+            "FROM hub_videos ORDER BY id DESC")
+    except Exception as exc:
+        logger.warning("hub local tables failed: %s", exc)
+        overrides, extra = {}, []
+    items = []
+    for hid, title, url, file_id, hidden, added_at in extra:
+        if hidden and not include_hidden:
+            continue
+        items.append({
+            "key": "hub:%s" % hid, "title": title or "ভিডিও",
+            "views": 0, "added_at": added_at or "",
+            "url": url or "", "file_id": file_id or "",
+            "hidden": bool(hidden), "hub_id": hid,
+        })
+    for row in rows:
+        key = _hub_key(row)
+        ov = overrides.get(key)
+        hidden = bool(ov and ov[2])
+        if hidden and not include_hidden:
+            continue
+        items.append({
+            "key": key,
+            "title": (ov[1] if ov and ov[1] else row[2]) or "ভিডিও",
+            "views": row[3] or 0, "added_at": row[4] or "",
+            "url": "", "file_id": row[1] or "",
+            "hidden": hidden, "hub_id": None,
+        })
+    return items
+
+
+def _hub_ads():
+    try:
+        links = [url for _id, url in get_ad_links() if url]
+    except Exception:
+        links = []
+    if not links:
+        links = list(SEED_AD_LINKS)
+    # Dedupe, keep order.
+    return list(dict.fromkeys(links))
+
+
+def _hub_ad_html(links, index):
+    if not links:
+        return ""
+    url = links[index % len(links)]
+    return (
+        '<div class="ad"><span>বিজ্ঞাপন</span>'
+        '<a href="%s" target="_blank" rel="noopener sponsored">'
+        'এখানে ক্লিক করে দেখুন</a></div>' % html.escape(url, quote=True))
+
+
+_HUB_CSS = """
+*{box-sizing:border-box}body{margin:0;font-family:system-ui,sans-serif;
+background:#0b0b12;color:#f2f2f7}a{color:inherit;text-decoration:none}
+header{position:sticky;top:0;background:linear-gradient(90deg,#1a0533,#3b0764);
+padding:14px 16px;display:flex;gap:12px;align-items:center;flex-wrap:wrap;z-index:5}
+.logo{font-size:24px;font-weight:800}.logo b{color:#facc15}
+.search{flex:1;min-width:180px;display:flex;gap:8px}
+input,button{font:inherit;border-radius:10px;border:1px solid #444;background:#171722;
+color:#fff;padding:10px 12px}button{background:#7c3aed;border:0;cursor:pointer}
+main{max-width:1200px;margin:auto;padding:16px}
+.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(210px,1fr));gap:14px}
+.card{background:#171722;border:1px solid #2a2a3a;border-radius:14px;overflow:hidden}
+.thumb{height:120px;display:flex;align-items:center;justify-content:center;
+font-size:44px;background:linear-gradient(135deg,#312e81,#831843)}
+.card .t{padding:10px;font-weight:600;line-height:1.35;min-height:58px}
+.meta{padding:0 10px 12px;color:#a1a1aa;font-size:13px}
+.ad{margin:16px 0;padding:14px;border:1px dashed #a16207;border-radius:12px;
+background:#1c1917;text-align:center}.ad span{display:block;color:#facc15;
+font-size:12px;margin-bottom:6px}.ad a{font-weight:700}
+video{width:100%;max-height:72vh;background:#000;border-radius:14px}
+.more{display:block;margin:22px auto;padding:12px 28px}
+.age{background:#450a0a;border:1px solid #991b1b;padding:10px 14px;
+border-radius:12px;margin-bottom:14px}
+form.box{background:#171722;padding:16px;border-radius:14px;margin:14px 0;
+display:grid;gap:10px}.row{display:flex;gap:8px;flex-wrap:wrap;align-items:center}
+small{color:#a1a1aa}
+"""
+
+
+def _hub_page(title, body):
+    return (
+        "<!doctype html><html lang=\"bn\"><head><meta charset=\"utf-8\">"
+        "<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">"
+        "<title>%s — BD Viral Hub</title><style>%s</style></head><body>"
+        "<header><a class=\"logo\" href=\"/hub\">BD <b>Viral Hub</b></a>"
+        "<form class=\"search\" action=\"/hub\" method=\"get\">"
+        "<input name=\"q\" placeholder=\"ভিডিও খুঁজুন...\" style=\"flex:1\">"
+        "<button>খুঁজুন</button></form>"
+        "<a href=\"/hub/admin\">Admin</a></header><main>%s</main>"
+        "</body></html>" % (html.escape(title), _HUB_CSS, body))
+
+
+def _hub_card(item):
+    key = _urlparse.quote(item["key"], safe="")
+    return (
+        '<a class="card" href="/hub/watch/%s"><div class="thumb">▶</div>'
+        '<div class="t">%s</div><div class="meta">👁 %s</div></a>'
+        % (key, html.escape(item["title"]), item["views"]))
+
+
+def _hub_home():
+    q = (request.args.get("q") or "").strip().lower()
+    items = _hub_items()
+    if q:
+        items = [i for i in items if q in i["title"].lower()]
+    total = len(items)
+    first = items[:24]
+    ads = _hub_ads()
+    body = (
+        '<div class="age">🔞 এই ওয়েবসাইট শুধু ১৮+ বয়সীদের জন্য।</div>'
+        + _hub_ad_html(ads, 0)
+        + "<p>মোট <b>%s</b>টা ভিডিও — নতুনগুলো আগে</p>" % total
+        + '<div class="grid" id="grid">'
+        + "".join(_hub_card(i) for i in first) + "</div>"
+        + _hub_ad_html(ads, 1)
+        + ('<button class="more" id="more">আরো ভিডিও দেখুন</button>'
+           if total > 24 else "")
+        + """<script>
+let page=1;const q=%s;const btn=document.getElementById('more');
+if(btn)btn.onclick=async()=>{btn.disabled=true;
+const r=await fetch('/hub/api/videos?page='+page+'&q='+encodeURIComponent(q));
+const d=await r.json();const g=document.getElementById('grid');
+for(const v of d.videos){const a=document.createElement('a');
+a.className='card';a.href='/hub/watch/'+encodeURIComponent(v.key);
+a.innerHTML='<div class="thumb">▶</div><div class="t"></div><div class="meta">👁 '+v.views+'</div>';
+a.querySelector('.t').textContent=v.title;g.appendChild(a);}
+page++;btn.disabled=false;if(!d.has_more)btn.remove();};
+</script>""" % json.dumps(q))
+    return _hub_page("ভিডিও", body), 200
+
+
+def _hub_api_videos():
+    try:
+        page = max(0, int(request.args.get("page") or 0))
+    except ValueError:
+        page = 0
+    q = (request.args.get("q") or "").strip().lower()
+    items = _hub_items()
+    if q:
+        items = [i for i in items if q in i["title"].lower()]
+    start = page * 24
+    chunk = items[start:start + 24]
+    return jsonify({
+        "total": len(items),
+        "has_more": start + 24 < len(items),
+        "videos": [{"key": i["key"], "title": i["title"],
+                    "views": i["views"]} for i in chunk],
+    })
+
+
+def _hub_find(key):
+    for item in _hub_items(include_hidden=True):
+        if item["key"] == key:
+            return item
+    return None
+
+
+def _hub_watch(key):
+    item = _hub_find(_urlparse.unquote(key))
+    if not item or item["hidden"]:
+        return _hub_page("পাওয়া যায়নি", "<p>ভিডিওটা পাওয়া যায়নি।</p>"), 404
+    ads = _hub_ads()
+    if item["url"]:
+        src = html.escape(item["url"], quote=True)
+    else:
+        src = "/hub/stream/" + _urlparse.quote(item["key"], safe="")
+    related = [i for i in _hub_items() if i["key"] != item["key"]][:12]
+    body = (
+        _hub_ad_html(ads, 0)
+        + '<video controls playsinline preload="metadata" src="%s"></video>' % src
+        + "<h2>%s</h2><p class=\"meta\">👁 %s</p>"
+        % (html.escape(item["title"]), item["views"])
+        + _hub_ad_html(ads, 1)
+        + "<h3>আরো ভিডিও</h3><div class=\"grid\">"
+        + "".join(_hub_card(i) for i in related) + "</div>")
+    return _hub_page(item["title"], body), 200
+
+
+def _hub_telegram_file_path(file_id):
+    now = time.time()
+    with _hub_file_path_lock:
+        cached = _hub_file_path_cache.get(file_id)
+        if cached and now - cached[1] < 3600:
+            return cached[0]
+    url = ("https://api.telegram.org/bot" + BOT_TOKEN
+           + "/getFile?file_id=" + _urlparse.quote(file_id, safe=""))
+    with urllib.request.urlopen(url, timeout=30) as resp:
+        data = json.loads(resp.read().decode())
+    if not data.get("ok"):
+        raise RuntimeError("getFile failed")
+    path = (data.get("result") or {}).get("file_path") or ""
+    if not path:
+        raise RuntimeError("getFile: no file_path")
+    with _hub_file_path_lock:
+        _hub_file_path_cache[file_id] = (path, now)
+    return path
+
+
+def _hub_stream(key):
+    item = _hub_find(_urlparse.unquote(key))
+    if not item or item["hidden"] or not item["file_id"] or not BOT_TOKEN:
+        return "not found", 404
+    try:
+        path = _hub_telegram_file_path(item["file_id"])
+    except Exception as exc:
+        logger.warning("hub stream getFile failed: %s", exc)
+        return ("ভিডিওটা এখন চালানো যাচ্ছে না। Telegram Bot API দিয়ে "
+                "২০ MB-এর বেশি ফাইল নামানো যায় না, তাই বড় ভিডিও "
+                "ওয়েবসাইটে নাও চলতে পারে।"), 502
+    upstream_url = ("https://api.telegram.org/file/bot" + BOT_TOKEN
+                    + "/" + path)
+    headers = {}
+    range_header = request.headers.get("Range")
+    if range_header:
+        headers["Range"] = range_header
+    req = urllib.request.Request(upstream_url, headers=headers)
+    try:
+        upstream = urllib.request.urlopen(req, timeout=60)
+    except Exception as exc:
+        logger.warning("hub stream upstream failed: %s", exc)
+        return "ভিডিওটা এখন চালানো যাচ্ছে না।", 502
+
+    def generate():
+        try:
+            while True:
+                chunk = upstream.read(65536)
+                if not chunk:
+                    break
+                yield chunk
+        finally:
+            try:
+                upstream.close()
+            except Exception:
+                pass
+
+    resp = Response(generate(), status=getattr(upstream, "status", 200))
+    for name in ("Content-Type", "Content-Length", "Content-Range",
+                 "Accept-Ranges"):
+        value = upstream.headers.get(name)
+        if value:
+            resp.headers[name] = value
+    if "Content-Type" not in resp.headers:
+        resp.headers["Content-Type"] = "video/mp4"
+    return resp
+
+
+def _hub_admin_cookie_value():
+    key = os.environ.get("WEBSITE_ADMIN_KEY", "")
+    if not key:
+        return ""
+    return _hmac.new(key.encode(), b"bd-viral-hub-admin",
+                     _hashlib.sha256).hexdigest()
+
+
+def _hub_is_admin():
+    expected = _hub_admin_cookie_value()
+    if not expected:
+        return False
+    return _hmac.compare_digest(
+        request.cookies.get("hub_admin", ""), expected)
+
+
+def _hub_admin():
+    if not os.environ.get("WEBSITE_ADMIN_KEY"):
+        body = ("<h2>Admin Panel</h2><p>Admin এখনো চালু হয়নি। "
+                "Railway-তে <b>WEBSITE_ADMIN_KEY</b> নামে নিজের গোপন "
+                "চাবি বসালে admin panel চালু হবে। চাবিটা কারো সাথে "
+                "শেয়ার কোরো না।</p>")
+        return _hub_page("Admin", body), 200
+    if request.method == "POST" and request.form.get("action") == "login":
+        key = os.environ.get("WEBSITE_ADMIN_KEY", "")
+        if _hmac.compare_digest(request.form.get("key", ""), key):
+            resp = Response("", status=302)
+            resp.headers["Location"] = "/hub/admin"
+            resp.set_cookie("hub_admin", _hub_admin_cookie_value(),
+                            httponly=True, samesite="Lax",
+                            max_age=7 * 24 * 3600)
+            return resp
+        return _hub_page("Admin", "<p>ভুল চাবি।</p>"), 403
+    if not _hub_is_admin():
+        body = ('<form class="box" method="post">'
+                '<input type="hidden" name="action" value="login">'
+                '<label>Admin গোপন চাবি</label>'
+                '<input type="password" name="key" required>'
+                '<button>ঢুকুন</button></form>')
+        return _hub_page("Admin", body), 200
+    if request.method == "POST":
+        action = request.form.get("action", "")
+        try:
+            _hub_tables()
+            if action == "add":
+                _local_execute(
+                    "INSERT INTO hub_videos (title, url, file_id, added_at) "
+                    "VALUES (?, ?, ?, ?)",
+                    ((request.form.get("title") or "ভিডিও")[:200],
+                     (request.form.get("url") or "").strip(),
+                     (request.form.get("file_id") or "").strip(),
+                     datetime.now().isoformat(timespec="seconds")))
+            elif action in ("edit", "hide", "show", "delete"):
+                key = request.form.get("key", "")
+                item = _hub_find(key)
+                if item and item["hub_id"] is not None:
+                    if action == "delete":
+                        _local_execute(
+                            "DELETE FROM hub_videos WHERE id=?",
+                            (item["hub_id"],))
+                    elif action == "edit":
+                        _local_execute(
+                            "UPDATE hub_videos SET title=? WHERE id=?",
+                            ((request.form.get("title") or "")[:200],
+                             item["hub_id"]))
+                    else:
+                        _local_execute(
+                            "UPDATE hub_videos SET hidden=? WHERE id=?",
+                            (1 if action == "hide" else 0, item["hub_id"]))
+                elif item:
+                    # Bot video: website-only override, bot data untouched.
+                    title = ((request.form.get("title") or "")[:200]
+                             if action == "edit" else None)
+                    hidden = 1 if action in ("hide", "delete") else 0
+                    _local_execute(
+                        "INSERT INTO hub_overrides (vkey, title, hidden) "
+                        "VALUES (?, ?, ?) ON CONFLICT(vkey) DO UPDATE SET "
+                        "title=COALESCE(excluded.title, hub_overrides.title), "
+                        "hidden=excluded.hidden",
+                        (key, title, hidden))
+        except Exception as exc:
+            logger.warning("hub admin action failed: %s", exc)
+        resp = Response("", status=302)
+        resp.headers["Location"] = "/hub/admin"
+        return resp
+    items = _hub_items(include_hidden=True)[:100]
+    rows = []
+    for item in items:
+        key = html.escape(item["key"], quote=True)
+        rows.append(
+            '<form class="box" method="post">'
+            '<input type="hidden" name="key" value="%s">'
+            '<div class="row"><input name="title" value="%s" style="flex:1">'
+            '<button name="action" value="edit">নাম বদলান</button>'
+            '<button name="action" value="%s">%s</button>'
+            '<button name="action" value="delete">ওয়েবসাইট থেকে সরান</button>'
+            '</div><small>%s</small></form>'
+            % (key, html.escape(item["title"], quote=True),
+               "show" if item["hidden"] else "hide",
+               "দেখান" if item["hidden"] else "লুকান",
+               "লুকানো আছে" if item["hidden"] else "দেখা যাচ্ছে"))
+    body = (
+        "<h2>Admin Panel</h2>"
+        "<p><small>ওয়েবসাইটের নিজের এডিট/লুকানো restart হলে হারাতে "
+        "পারে। বটের ভিডিও/user এখান থেকে মুছবে না।</small></p>"
+        '<form class="box" method="post">'
+        '<input type="hidden" name="action" value="add">'
+        '<input name="title" placeholder="ভিডিওর নাম" required>'
+        '<input name="url" placeholder="সরাসরি ভিডিও লিংক (থাকলে)">'
+        '<input name="file_id" placeholder="Telegram file_id (থাকলে)">'
+        '<button>ওয়েবসাইটে ভিডিও যোগ করুন</button></form>'
+        "<h3>সবশেষ ১০০টা ভিডিও</h3>" + "".join(rows))
+    return _hub_page("Admin", body), 200
+
+
+
 # ---------------- Health server (Render free) ----------------
 
 def start_health_server():
@@ -4152,6 +4561,26 @@ def start_health_server():
     @app.route("/", methods=["GET"])
     def health():
         return f"{BOT_NAME} is running", 200
+
+    @app.route("/hub", methods=["GET"])
+    def hub_home():
+        return _hub_home()
+
+    @app.route("/hub/api/videos", methods=["GET"])
+    def hub_api_videos():
+        return _hub_api_videos()
+
+    @app.route("/hub/watch/<path:key>", methods=["GET"])
+    def hub_watch(key):
+        return _hub_watch(key)
+
+    @app.route("/hub/stream/<path:key>", methods=["GET"])
+    def hub_stream(key):
+        return _hub_stream(key)
+
+    @app.route("/hub/admin", methods=["GET", "POST"])
+    def hub_admin():
+        return _hub_admin()
 
     @app.route("/play/<token>", methods=["GET"])
     def play(token):
@@ -4681,6 +5110,7 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "🎬 ভিডিও দেখুন",
         "🎬 ভিডিও",  # পুরনো কিবোর্ডের জন্য
         "📢 অফিসিয়াল Channel",
+        "🌐 Website",
         "⚙️ অ্যাডমিন প্যানেল",
     )
     if awaiting and is_admin(user_id) and text not in menu_buttons:
@@ -4838,6 +5268,15 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 InlineKeyboardButton(
                     "📢 Channel-এ Join করো",
                     url=official_channel_link())]]),
+        )
+        return
+    if text == "🌐 Website":
+        _reply_bg(update.message,
+            "🌐 BD Viral Hub ওয়েবসাইটে সব ভিডিও দেখতে পারো। "
+            "নিচের বাটনে চাপ দাও।",
+            reply_markup=InlineKeyboardMarkup([[
+                InlineKeyboardButton(
+                    "🌐 Website-এ ভিডিও দেখুন", url=WEBSITE_URL)]]),
         )
         return
     if text == "⚙️ অ্যাডমিন প্যানেল":
