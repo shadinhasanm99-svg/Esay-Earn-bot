@@ -4342,7 +4342,20 @@ def _hub_ads():
     return list(dict.fromkeys(links))
 
 
+_HUB_BANNER_HTML = (
+    '<div class="ad"><span>বিজ্ঞাপন</span>'
+    '<script>atOptions={'
+    "'key':'162944f28130d10df0ee2552c063f255',"
+    "'format':'iframe','height':250,'width':300,'params':{}};"
+    '</script>'
+    '<script data-cfasync="false" '
+    'src="https://brijmohan.org/22/'
+    '162944f28130d10df0ee2552c063f255"></script></div>')
+
+
 def _hub_ad_html(links, index):
+    if index == 0:
+        return _HUB_BANNER_HTML
     if not links:
         return ""
     url = links[index % len(links)]
@@ -4544,7 +4557,7 @@ def _hub_watch(key):
     else:
         src = "/hub/stream/" + _urlparse.quote(item["key"], safe="")
     related = [i for i in _hub_items() if i["key"] != item["key"]][:12]
-    if ads:
+    if True:
         # 5-second labelled ad gate; clicking the ad is optional,
         # never required. Skip reveals/starts the player.
         player = (
