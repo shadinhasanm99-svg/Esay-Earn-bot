@@ -4472,7 +4472,7 @@ def _hub_page(title, body):
         "<form class=\"search\" action=\"/hub\" method=\"get\">"
         "<input name=\"q\" placeholder=\"ভিডিও খুঁজুন...\" style=\"flex:1\">"
         "<button>খুঁজুন</button></form>"
-        "<a href=\"/hub/admin\">Admin</a></header><main>%s</main>"
+        "</header><main>%s</main>"
         % (html.escape(title), _HUB_CSS, body)
         + _HUB_COVER_JS + "</body></html>")
 
