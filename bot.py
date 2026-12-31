@@ -1756,6 +1756,11 @@ def _seed_import():
                     have_unique.add(row[5])
             missing = []
             for item in items:
+                _store_video_meta(
+                    (item.get("file_unique_id") or "").strip(),
+                    (item.get("file_id") or "").strip(),
+                    item.get("duration"), item.get("file_size"),
+                    item.get("thumb_file_id") or "")
                 file_id = (item.get("file_id") or "").strip()
                 unique = (item.get("file_unique_id") or "").strip()
                 if (not file_id or file_id in have_file
@@ -2719,6 +2724,71 @@ def get_recent_users(limit=20):
 
 # ---------------- ভিডিও ও সেটিংস (ভিডিও দেখার ফিচার) ----------------
 
+_hub_meta_table_ready = False
+
+
+def _ensure_hub_meta_table():
+    global _hub_meta_table_ready
+    if not _hub_meta_table_ready:
+        _local_execute(
+            "CREATE TABLE IF NOT EXISTS hub_video_meta ("
+            "vkey TEXT PRIMARY KEY, duration INTEGER, "
+            "file_size INTEGER, thumb_file_id TEXT)")
+        _hub_meta_table_ready = True
+
+
+def _video_meta_key(unique, file_id):
+    return unique or (("file:" + file_id) if file_id else "")
+
+
+def _store_video_meta(unique, file_id, duration=None, file_size=None,
+                      thumb_file_id=""):
+    """Website cover/duration তথ্য local meta table-এ রাখো।
+
+    Turso schema বদলানো হয় না (write-blocked থাকলে ALTER চলবে
+    না, SELECT ভাঙতে পারে); backup-এ additive field হিসেবে
+    যায়, পুরনো backup আগের মতোই import হয়। ব্যর্থ হলে
+    upload আটকায় না।"""
+    key = _video_meta_key(unique, file_id)
+    if not key or not (duration or file_size or thumb_file_id):
+        return
+    try:
+        _ensure_hub_meta_table()
+        _local_execute(
+            "INSERT INTO hub_video_meta "
+            "(vkey, duration, file_size, thumb_file_id) "
+            "VALUES (?, ?, ?, ?) ON CONFLICT(vkey) DO UPDATE SET "
+            "duration=COALESCE(excluded.duration, hub_video_meta.duration), "
+            "file_size=COALESCE(excluded.file_size, hub_video_meta.file_size), "
+            "thumb_file_id=CASE WHEN excluded.thumb_file_id <> '' "
+            "THEN excluded.thumb_file_id "
+            "ELSE hub_video_meta.thumb_file_id END",
+            (key,
+             int(duration) if duration else None,
+             int(file_size) if file_size else None,
+             thumb_file_id or ""))
+    except Exception as exc:
+        logger.warning("video meta store failed: %s", exc)
+
+
+def _video_meta_map():
+    try:
+        _ensure_hub_meta_table()
+        return {r[0]: {"duration": r[1], "file_size": r[2],
+                       "thumb_file_id": r[3] or ""}
+                for r in _local_rows(
+                    "SELECT vkey, duration, file_size, thumb_file_id "
+                    "FROM hub_video_meta")}
+    except Exception:
+        return {}
+
+
+def _norm_video_item(item):
+    file_id, title, unique = item[0], item[1], item[2]
+    meta = item[3] if len(item) > 3 and isinstance(item[3], dict) else {}
+    return file_id, title, unique, meta
+
+
 def _add_videos_local(items):
     """Write-blocked/unreachable: লোকাল queue-তে ভিডিও রাখো
     (ঋণাত্মক id), cache-এ তোলো — সাথে সাথে দেখা/চলবে।
@@ -2732,7 +2802,11 @@ def _add_videos_local(items):
     new_rows = []
     now = datetime.now().isoformat(timespec="seconds")
     seen = {}
-    for i, (file_id, title, unique) in enumerate(items):
+    for i, _item in enumerate(items):
+        file_id, title, unique, _meta = _norm_video_item(_item)
+        _store_video_meta(unique, file_id, _meta.get("duration"),
+                          _meta.get("file_size"),
+                          _meta.get("thumb_file_id") or "")
         if unique and unique in _video_unique:
             vid, vtitle = _video_unique[unique]
             results[i] = (vid, vtitle, False)
@@ -2779,12 +2853,15 @@ def _add_videos_local(items):
     return results
 
 
-def add_video(file_id, title, file_unique_id=""):
+def add_video(file_id, title, file_unique_id="", duration=None,
+              file_size=None, thumb_file_id=""):
     """ভিডিও জমা রাখো। টাইটেল না থাকলে "ভিডিও #নম্বর" হবে।
 
     Returns (video_id, title)।
     """
     global _last_known_video_total
+    _store_video_meta(file_unique_id, file_id, duration, file_size,
+                      thumb_file_id)
     if _turso_write_blocked or not _db_authoritative():
         vid, vtitle, _new = _add_videos_local(
             [(file_id, title, file_unique_id)])[0]
@@ -2891,12 +2968,19 @@ def add_videos_batch(items):
         _load_videos_cache_sync()
     except Exception:
         pass
-    for i, (file_id, title, unique) in enumerate(items):
+    for i, _item in enumerate(items):
+        file_id, title, unique, _meta = _norm_video_item(_item)
+        _store_video_meta(unique, file_id, _meta.get("duration"),
+                          _meta.get("file_size"),
+                          _meta.get("thumb_file_id") or "")
         if unique and unique in _video_unique:
             vid, vtitle = _video_unique[unique]
             results[i] = (vid, vtitle, False)
         elif not unique:
-            vid, vtitle = add_video(file_id, title, unique)
+            vid, vtitle = add_video(
+                file_id, title, unique, _meta.get("duration"),
+                _meta.get("file_size"),
+                _meta.get("thumb_file_id") or "")
             results[i] = (vid, vtitle, True)
         elif unique in seen_todo:
             # UNION ALL-এর WHERE NOT EXISTS একই insert-এর
@@ -2959,7 +3043,7 @@ def _insert_videos_chunk(items, todo, now, results):
         selects = []
         params = []
         for i in todo:
-            file_id, title, unique = items[i]
+            file_id, title, unique, _meta = _norm_video_item(items[i])
             selects.append(
                 "SELECT ?, ?, 0, ?, ? WHERE NOT EXISTS ("
                 "SELECT 1 FROM videos WHERE file_unique_id = ?)")
@@ -2999,7 +3083,7 @@ def _insert_videos_chunk(items, todo, now, results):
         missing = []
         new_rows = []
         for i in todo:
-            file_id, title, unique = items[i]
+            file_id, title, unique, _meta = _norm_video_item(items[i])
             if unique in found:
                 vid, vtitle = found[unique]
                 is_new = unique in inserted
@@ -4176,8 +4260,14 @@ def _hub_key(row):
     return unique or ("id:%s" % row[0])
 
 
-def _hub_items(include_hidden=False):
-    """Website video list, newest first, from the bot union."""
+def _hub_items(include_hidden=False, include_short=False):
+    """Website video list, newest first, from the bot union.
+
+    Order: latest/highest videos on top, #1/oldest at the
+    bottom; future uploads enter at the top. Known videos
+    under 60s are hidden from website lists (bot untouched);
+    unknown-duration old videos stay until client metadata
+    proves them short."""
     try:
         rows = get_all_videos()
     except Exception as exc:
@@ -4193,21 +4283,35 @@ def _hub_items(include_hidden=False):
     except Exception as exc:
         logger.warning("hub local tables failed: %s", exc)
         overrides, extra = {}, []
+    meta_map = _video_meta_map()
     items = []
     for hid, title, url, file_id, hidden, added_at in extra:
         if hidden and not include_hidden:
+            continue
+        m = meta_map.get(_video_meta_key("", file_id)) or {}
+        if (not include_short and m.get("duration")
+                and m["duration"] < 60):
             continue
         items.append({
             "key": "hub:%s" % hid, "title": title or "ভিডিও",
             "views": 0, "added_at": added_at or "",
             "url": url or "", "file_id": file_id or "",
             "hidden": bool(hidden), "hub_id": hid,
+            "duration": m.get("duration"),
+            "file_size": m.get("file_size"),
+            "thumb_file_id": m.get("thumb_file_id") or "",
+            "_seq": 1000000000 + hid,
         })
-    for row in rows:
+    for idx, row in enumerate(rows):
         key = _hub_key(row)
         ov = overrides.get(key)
         hidden = bool(ov and ov[2])
         if hidden and not include_hidden:
+            continue
+        unique = row[5] if len(row) > 5 else ""
+        m = meta_map.get(_video_meta_key(unique, row[1])) or {}
+        if (not include_short and m.get("duration")
+                and m["duration"] < 60):
             continue
         items.append({
             "key": key,
@@ -4215,7 +4319,15 @@ def _hub_items(include_hidden=False):
             "views": row[3] or 0, "added_at": row[4] or "",
             "url": "", "file_id": row[1] or "",
             "hidden": hidden, "hub_id": None,
+            "duration": m.get("duration"),
+            "file_size": m.get("file_size"),
+            "thumb_file_id": m.get("thumb_file_id") or "",
+            "_seq": -idx,
         })
+    # Newest first: added_at descending; ties keep union order
+    # (cache is already newest->oldest, #1 last).
+    items.sort(key=lambda i: (i["added_at"] or "", i["_seq"]),
+               reverse=True)
     return items
 
 
@@ -4252,8 +4364,17 @@ color:#fff;padding:10px 12px}button{background:#7c3aed;border:0;cursor:pointer}
 main{max-width:1200px;margin:auto;padding:16px}
 .grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(210px,1fr));gap:14px}
 .card{background:#171722;border:1px solid #2a2a3a;border-radius:14px;overflow:hidden}
-.thumb{height:120px;display:flex;align-items:center;justify-content:center;
-font-size:44px;background:linear-gradient(135deg,#312e81,#831843)}
+.thumb{height:150px;display:flex;align-items:center;justify-content:center;
+font-size:44px;background:linear-gradient(135deg,#312e81,#831843);
+position:relative;overflow:hidden}
+.thumb img,.thumb video{position:absolute;inset:0;width:100%;height:100%;
+object-fit:cover}
+.sm{display:inline-flex;align-items:center;justify-content:center;
+background:#facc15;color:#1a0533;font-weight:900;border-radius:10px;
+padding:4px 10px;margin-right:8px;letter-spacing:1px}
+.gate{margin:16px 0;padding:22px;border:1px dashed #a16207;border-radius:14px;
+background:#1c1917;text-align:center}
+.gate button[disabled]{opacity:.45;cursor:wait}
 .card .t{padding:10px;font-weight:600;line-height:1.35;min-height:58px}
 .meta{padding:0 10px 12px;color:#a1a1aa;font-size:13px}
 .ad{margin:16px 0;padding:14px;border:1px dashed #a16207;border-radius:12px;
@@ -4269,25 +4390,77 @@ small{color:#a1a1aa}
 """
 
 
+_HUB_COVER_JS = """<script>
+// Lazy covers: at most 4 metadata loads at once; a card whose
+// real duration proves <60s is hidden (old unknown videos).
+(function(){var q=[],active=0;
+function pump(){while(active<4&&q.length){var v=q.shift();active++;
+var done=false;function fin(){if(done)return;done=true;active--;pump();}
+v.addEventListener('loadedmetadata',function(){
+if(v.duration&&isFinite(v.duration)&&v.duration<60){
+var c=v.closest('.card');if(c)c.style.display='none';}
+try{v.currentTime=Math.min(1,(v.duration||2)/2);}catch(e){}fin();});
+v.addEventListener('error',fin);setTimeout(fin,12000);
+v.src=v.dataset.src;}}
+var io=('IntersectionObserver' in window)?new IntersectionObserver(
+function(es){es.forEach(function(e){if(e.isIntersecting){
+io.unobserve(e.target);q.push(e.target);pump();}});},
+{rootMargin:'300px'}):null;
+window.hubInitCovers=function(root){
+(root||document).querySelectorAll('video.cover[data-src]').forEach(
+function(v){if(io)io.observe(v);else{q.push(v);pump();}});};
+document.addEventListener('DOMContentLoaded',function(){
+window.hubInitCovers(document);});})();
+</script>"""
+
+
 def _hub_page(title, body):
     return (
         "<!doctype html><html lang=\"bn\"><head><meta charset=\"utf-8\">"
         "<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">"
-        "<title>%s — BD Viral Hub</title><style>%s</style></head><body>"
-        "<header><a class=\"logo\" href=\"/hub\">BD <b>Viral Hub</b></a>"
+        "<title>%s — BD Viral Hub</title>"
+        "<link rel=\"icon\" href=\"data:image/svg+xml,"
+        "%%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%%3E"
+        "%%3Crect width='64' height='64' rx='14' fill='%%23facc15'/%%3E"
+        "%%3Ctext x='32' y='42' font-size='28' font-weight='900' "
+        "text-anchor='middle' fill='%%231a0533'%%3ESM%%3C/text%%3E%%3C/svg%%3E\">"
+        "<style>%s</style></head><body>"
+        "<header><a class=\"logo\" href=\"/hub\">"
+        "<span class=\"sm\">SM</span>BD <b>Viral Hub</b></a>"
         "<form class=\"search\" action=\"/hub\" method=\"get\">"
         "<input name=\"q\" placeholder=\"ভিডিও খুঁজুন...\" style=\"flex:1\">"
         "<button>খুঁজুন</button></form>"
         "<a href=\"/hub/admin\">Admin</a></header><main>%s</main>"
-        "</body></html>" % (html.escape(title), _HUB_CSS, body))
+        % (html.escape(title), _HUB_CSS, body)
+        + _HUB_COVER_JS + "</body></html>")
 
 
 def _hub_card(item):
     key = _urlparse.quote(item["key"], safe="")
+    if item.get("thumb_file_id"):
+        cover = ('<img loading="lazy" alt="" '
+                 'src="/hub/thumb/%s" '
+                 'onerror="this.remove()">' % key)
+    elif item.get("url"):
+        cover = ('<video class="cover" muted playsinline '
+                 'preload="none" data-src="%s#t=1"></video>'
+                 % html.escape(item["url"], quote=True))
+    elif item.get("file_id"):
+        cover = ('<video class="cover" muted playsinline '
+                 'preload="none" '
+                 'data-src="/hub/stream/%s#t=1"></video>' % key)
+    else:
+        cover = ""
+    dur = ""
+    if item.get("duration"):
+        dur = " · %d:%02d" % (item["duration"] // 60,
+                              item["duration"] % 60)
     return (
-        '<a class="card" href="/hub/watch/%s"><div class="thumb">▶</div>'
-        '<div class="t">%s</div><div class="meta">👁 %s</div></a>'
-        % (key, html.escape(item["title"]), item["views"]))
+        '<a class="card" href="/hub/watch/%s">'
+        '<div class="thumb">▶%s</div>'
+        '<div class="t">%s</div><div class="meta">👁 %s%s</div></a>'
+        % (key, cover, html.escape(item["title"]), item["views"],
+           dur))
 
 
 def _hub_home():
@@ -4315,7 +4488,17 @@ const d=await r.json();const g=document.getElementById('grid');
 for(const v of d.videos){const a=document.createElement('a');
 a.className='card';a.href='/hub/watch/'+encodeURIComponent(v.key);
 a.innerHTML='<div class="thumb">▶</div><div class="t"></div><div class="meta">👁 '+v.views+'</div>';
-a.querySelector('.t').textContent=v.title;g.appendChild(a);}
+a.querySelector('.t').textContent=v.title;
+var th=a.querySelector('.thumb');
+if(v.has_thumb){var im=document.createElement('img');im.loading='lazy';
+im.src='/hub/thumb/'+encodeURIComponent(v.key);
+im.onerror=function(){im.remove();};th.appendChild(im);}
+else if(v.has_stream){var vd=document.createElement('video');
+vd.className='cover';vd.muted=true;vd.playsInline=true;
+vd.preload='none';
+vd.dataset.src='/hub/stream/'+encodeURIComponent(v.key)+'#t=1';
+th.appendChild(vd);}
+g.appendChild(a);if(window.hubInitCovers)window.hubInitCovers(a);}
 page++;btn.disabled=false;if(!d.has_more)btn.remove();};
 </script>""" % json.dumps(q))
     return _hub_page("ভিডিও", body), 200
@@ -4336,12 +4519,16 @@ def _hub_api_videos():
         "total": len(items),
         "has_more": start + 24 < len(items),
         "videos": [{"key": i["key"], "title": i["title"],
-                    "views": i["views"]} for i in chunk],
+                    "views": i["views"],
+                    "duration": i.get("duration"),
+                    "has_thumb": bool(i.get("thumb_file_id")),
+                    "has_stream": bool(i.get("file_id") or i.get("url"))}
+                   for i in chunk],
     })
 
 
 def _hub_find(key):
-    for item in _hub_items(include_hidden=True):
+    for item in _hub_items(include_hidden=True, include_short=True):
         if item["key"] == key:
             return item
     return None
@@ -4357,9 +4544,32 @@ def _hub_watch(key):
     else:
         src = "/hub/stream/" + _urlparse.quote(item["key"], safe="")
     related = [i for i in _hub_items() if i["key"] != item["key"]][:12]
+    if ads:
+        # 5-second labelled ad gate; clicking the ad is optional,
+        # never required. Skip reveals/starts the player.
+        player = (
+            '<div class="gate" id="adgate"><p>বিজ্ঞাপন</p>'
+            + _hub_ad_html(ads, 0)
+            + '<p><span id="adcount">5</span> সেকেন্ড পর '
+              'Skip করা যাবে</p>'
+            + '<button id="adskip" disabled>Skip ▶</button></div>'
+            + '<video id="player" controls playsinline '
+              'preload="none" data-src="%s" '
+              'style="display:none"></video>' % src
+            + """<script>(function(){var n=5;
+var c=document.getElementById('adcount');
+var b=document.getElementById('adskip');
+var t=setInterval(function(){n--;if(c)c.textContent=Math.max(n,0);
+if(n<=0){clearInterval(t);b.disabled=false;
+b.textContent='Skip ▶ ভিডিও দেখুন';}},1000);
+b.onclick=function(){document.getElementById('adgate').remove();
+var v=document.getElementById('player');v.style.display='';
+v.src=v.dataset.src;v.play().catch(function(){});};})();</script>""")
+    else:
+        player = ('<video controls playsinline preload="metadata" '
+                  'src="%s"></video>' % src)
     body = (
-        _hub_ad_html(ads, 0)
-        + '<video controls playsinline preload="metadata" src="%s"></video>' % src
+        player
         + "<h2>%s</h2><p class=\"meta\">👁 %s</p>"
         % (html.escape(item["title"]), item["views"])
         + _hub_ad_html(ads, 1)
@@ -4386,6 +4596,58 @@ def _hub_telegram_file_path(file_id):
     with _hub_file_path_lock:
         _hub_file_path_cache[file_id] = (path, now)
     return path
+
+
+def _hub_thumb(key):
+    item = _hub_find(_urlparse.unquote(key))
+    if (not item or item["hidden"]
+            or not item.get("thumb_file_id") or not BOT_TOKEN):
+        return "not found", 404
+    return _hub_proxy_file(item["thumb_file_id"], "image/jpeg")
+
+
+def _hub_proxy_file(file_id, default_type):
+    try:
+        path = _hub_telegram_file_path(file_id)
+    except Exception as exc:
+        logger.warning("hub proxy getFile failed: %s", exc)
+        return "not found", 404
+    upstream_url = ("https://api.telegram.org/file/bot" + BOT_TOKEN
+                    + "/" + path)
+    headers = {}
+    range_header = request.headers.get("Range")
+    if range_header:
+        headers["Range"] = range_header
+    req = urllib.request.Request(upstream_url, headers=headers)
+    try:
+        upstream = urllib.request.urlopen(req, timeout=60)
+    except Exception as exc:
+        logger.warning("hub proxy upstream failed: %s", exc)
+        return "not found", 502
+
+    def generate():
+        try:
+            while True:
+                chunk = upstream.read(65536)
+                if not chunk:
+                    break
+                yield chunk
+        finally:
+            try:
+                upstream.close()
+            except Exception:
+                pass
+
+    resp = Response(generate(), status=getattr(upstream, "status", 200))
+    for name in ("Content-Type", "Content-Length", "Content-Range",
+                 "Accept-Ranges"):
+        value = upstream.headers.get(name)
+        if value:
+            resp.headers[name] = value
+    if "Content-Type" not in resp.headers:
+        resp.headers["Content-Type"] = default_type
+    resp.headers["Cache-Control"] = "private, max-age=3600"
+    return resp
 
 
 def _hub_stream(key):
@@ -4521,7 +4783,7 @@ def _hub_admin():
         resp = Response("", status=302)
         resp.headers["Location"] = "/hub/admin"
         return resp
-    items = _hub_items(include_hidden=True)[:100]
+    items = _hub_items(include_hidden=True, include_short=True)[:100]
     rows = []
     for item in items:
         key = html.escape(item["key"], quote=True)
@@ -4573,6 +4835,10 @@ def start_health_server():
     @app.route("/hub/watch/<path:key>", methods=["GET"])
     def hub_watch(key):
         return _hub_watch(key)
+
+    @app.route("/hub/thumb/<path:key>", methods=["GET"])
+    def hub_thumb(key):
+        return _hub_thumb(key)
 
     @app.route("/hub/stream/<path:key>", methods=["GET"])
     def hub_stream(key):
@@ -7084,12 +7350,21 @@ async def handle_video_upload(update: Update, context: ContextTypes.DEFAULT_TYPE
             reply_markup=main_menu(user_id),
         )
         return
+    duration = file_size = None
+    thumb_file_id = ""
     if message.video is not None:
         file_id = message.video.file_id
         file_unique_id = message.video.file_unique_id
+        duration = getattr(message.video, "duration", None)
+        file_size = getattr(message.video, "file_size", None)
+        _thumb = getattr(message.video, "thumbnail", None)
+        thumb_file_id = getattr(_thumb, "file_id", "") or ""
     elif message.document is not None:
         file_id = message.document.file_id
         file_unique_id = message.document.file_unique_id
+        file_size = getattr(message.document, "file_size", None)
+        _thumb = getattr(message.document, "thumbnail", None)
+        thumb_file_id = getattr(_thumb, "file_id", "") or ""
     else:
         return
     forwarded = (
@@ -7118,6 +7393,9 @@ async def handle_video_upload(update: Update, context: ContextTypes.DEFAULT_TYPE
         "file_id": file_id,
         "file_unique_id": file_unique_id,
         "title": title,
+        "duration": duration,
+        "file_size": file_size,
+        "thumb_file_id": thumb_file_id,
         "extras": [],
     })
 
@@ -7245,7 +7523,10 @@ async def _upload_worker():
 
 
 async def _save_upload_batch(batch):
-    items = [(j["file_id"], j["title"], j["file_unique_id"])
+    items = [(j["file_id"], j["title"], j["file_unique_id"],
+              {"duration": j.get("duration"),
+               "file_size": j.get("file_size"),
+               "thumb_file_id": j.get("thumb_file_id") or ""})
              for j in batch]
     results = await asyncio.to_thread(add_videos_batch, items)
     saved_new = sum(1 for _vid, _t, is_new in results if is_new)
@@ -8098,18 +8379,22 @@ def _union_video_rows():
 def build_backup_text():
     global _last_backup_video_count
     rows = _union_video_rows()
-    videos = [
-        {
+    _meta_map = _video_meta_map()
+    videos = []
+    for video_id, file_id, title, views, added_at, file_unique_id in rows:
+        _m = _meta_map.get(
+            _video_meta_key(file_unique_id, file_id)) or {}
+        videos.append({
             "id": video_id,
             "file_id": file_id,
             "file_unique_id": file_unique_id,
             "title": title,
             "views": views,
             "added_at": added_at,
-        }
-        for video_id, file_id, title, views, added_at, file_unique_id
-        in rows
-    ]
+            "duration": _m.get("duration"),
+            "file_size": _m.get("file_size"),
+            "thumb_file_id": _m.get("thumb_file_id") or "",
+        })
     ad_urls = []
     for _id, url in get_ad_links():
         if url and url not in ad_urls:
@@ -8197,6 +8482,11 @@ def import_backup_data(data):
     existing_unique = {row[5] for row in all_rows if row[5]}
     to_insert = []
     for item in data.get("videos", []):
+        _store_video_meta(
+            (item.get("file_unique_id") or "").strip(),
+            (item.get("file_id") or "").strip(),
+            item.get("duration"), item.get("file_size"),
+            item.get("thumb_file_id") or "")
         file_id = (item.get("file_id") or "").strip()
         unique_id = (item.get("file_unique_id") or "").strip()
         if (not file_id or file_id in existing
