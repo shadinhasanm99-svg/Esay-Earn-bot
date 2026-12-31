@@ -4243,6 +4243,39 @@ import urllib.parse as _urlparse
 
 _hub_file_path_cache = {}
 _hub_file_path_lock = threading.Lock()
+# Telegram Bot API cannot download files over 20 MB, so the
+# website only ever shows videos at or under this size.
+_HUB_MAX_BYTES = 20 * 1024 * 1024
+# file_id -> (file_path, file_size, timestamp); a path of ""
+# is a cached getFile refusal (too big / unavailable).
+_hub_file_info_cache = {}
+_hub_file_locks = {}
+# Keys/file_ids proven >20MB this run: hidden immediately,
+# even before the learned size lands in the meta table.
+_hub_oversize_keys = set()
+_hub_oversize_file_ids = set()
+# Short-lived hub list cache: every cover/stream request used
+# to rebuild the whole 5k+ list (DB reads + scan), which made
+# thumbnails crawl. 15s keeps new uploads appearing promptly.
+_hub_items_cache = {}
+_hub_items_lock = threading.Lock()
+
+
+def _hub_items_invalidate():
+    with _hub_items_lock:
+        _hub_items_cache.clear()
+
+
+def _hub_mark_oversize(item, size=None):
+    if item:
+        _hub_oversize_keys.add(item.get("key") or "")
+        if item.get("file_id"):
+            _hub_oversize_file_ids.add(item["file_id"])
+        key = item.get("key") or ""
+        unique = "" if key.startswith(("id:", "hub:")) else key
+        _store_video_meta(unique, item.get("file_id") or "",
+                          file_size=size or (_HUB_MAX_BYTES + 1))
+    _hub_items_invalidate()
 
 
 def _hub_tables():
@@ -4253,6 +4286,49 @@ def _hub_tables():
         "CREATE TABLE IF NOT EXISTS hub_videos ("
         "id INTEGER PRIMARY KEY AUTOINCREMENT, title TEXT, url TEXT, "
         "file_id TEXT, hidden INTEGER NOT NULL DEFAULT 0, added_at TEXT)")
+    _local_execute(
+        "CREATE TABLE IF NOT EXISTS hub_settings ("
+        "skey TEXT PRIMARY KEY, svalue TEXT)")
+
+
+def _hub_setting_get(skey):
+    try:
+        _hub_tables()
+        rows = _local_rows(
+            "SELECT svalue FROM hub_settings WHERE skey=?", (skey,))
+        return (rows[0][0] or "") if rows else ""
+    except Exception:
+        return ""
+
+
+def _hub_setting_set(skey, value):
+    _hub_tables()
+    if value:
+        _local_execute(
+            "INSERT INTO hub_settings (skey, svalue) VALUES (?, ?) "
+            "ON CONFLICT(skey) DO UPDATE SET svalue=excluded.svalue",
+            (skey, value))
+    else:
+        _local_execute(
+            "DELETE FROM hub_settings WHERE skey=?", (skey,))
+
+
+def _hub_community_link():
+    link = (_hub_setting_get("community_link") or "").strip()
+    if link.startswith(("https://", "http://", "tg://")) \
+            and " " not in link:
+        return link
+    return ""
+
+
+def _hub_footer():
+    link = _hub_community_link()
+    if not link:
+        return ""
+    return ('<footer class="hubfoot">'
+            '<a class="community" href="%s" target="_blank" '
+            'rel="noopener">👥 Community</a></footer>'
+            % html.escape(link, quote=True))
 
 
 def _hub_key(row):
@@ -4260,11 +4336,11 @@ def _hub_key(row):
     return unique or ("id:%s" % row[0])
 
 
-def _hub_items(include_hidden=False, include_short=False):
-    """Website video list, newest first, from the bot union.
+def _hub_items_uncached(include_hidden=False, include_short=False):
+    """Website video list, oldest first, from the bot union.
 
-    Order: latest/highest videos on top, #1/oldest at the
-    bottom; future uploads enter at the top. Known videos
+    Order: #1/oldest videos on top, latest/highest at the
+    bottom; future uploads enter at the end. Known videos
     under 60s are hidden from website lists (bot untouched);
     unknown-duration old videos stay until client metadata
     proves them short."""
@@ -4292,6 +4368,10 @@ def _hub_items(include_hidden=False, include_short=False):
         if (not include_short and m.get("duration")
                 and m["duration"] < 60):
             continue
+        if ((m.get("file_size") or 0) > _HUB_MAX_BYTES
+                or ("hub:%s" % hid) in _hub_oversize_keys
+                or (file_id and file_id in _hub_oversize_file_ids)):
+            continue
         items.append({
             "key": "hub:%s" % hid, "title": title or "ভিডিও",
             "views": 0, "added_at": added_at or "",
@@ -4313,6 +4393,10 @@ def _hub_items(include_hidden=False, include_short=False):
         if (not include_short and m.get("duration")
                 and m["duration"] < 60):
             continue
+        if ((m.get("file_size") or 0) > _HUB_MAX_BYTES
+                or key in _hub_oversize_keys
+                or (row[1] and row[1] in _hub_oversize_file_ids)):
+            continue
         items.append({
             "key": key,
             "title": (ov[1] if ov and ov[1] else row[2]) or "ভিডিও",
@@ -4324,10 +4408,36 @@ def _hub_items(include_hidden=False, include_short=False):
             "thumb_file_id": m.get("thumb_file_id") or "",
             "_seq": -idx,
         })
-    # Newest first: added_at descending; ties keep union order
-    # (cache is already newest->oldest, #1 last).
+    # Oldest first: added_at ascending, #1/oldest on top,
+    # newest at the bottom; future uploads enter at the end.
     items.sort(key=lambda i: (i["added_at"] or "", i["_seq"]))
-    return items
+    # Never show the same video twice: dedupe by key
+    # (file_unique_id, or hub/id fallback), keeping the
+    # first/oldest occurrence.
+    seen = set()
+    unique_items = []
+    for item in items:
+        if item["key"] in seen:
+            continue
+        seen.add(item["key"])
+        unique_items.append(item)
+    return unique_items
+
+
+def _hub_items(include_hidden=False, include_short=False):
+    cache_key = (bool(include_hidden), bool(include_short))
+    now = time.time()
+    with _hub_items_lock:
+        cached = _hub_items_cache.get(cache_key)
+        if cached and now - cached[0] < 15:
+            return list(cached[1])
+    with _hub_items_lock:
+        cached = _hub_items_cache.get(cache_key)
+        if cached and time.time() - cached[0] < 15:
+            return list(cached[1])
+        items = _hub_items_uncached(include_hidden, include_short)
+        _hub_items_cache[cache_key] = (time.time(), items)
+    return list(items)
 
 
 def _hub_ads():
@@ -4413,50 +4523,72 @@ border-radius:12px;margin-bottom:14px}
 form.box{background:#171722;padding:16px;border-radius:14px;margin:14px 0;
 display:grid;gap:10px}.row{display:flex;gap:8px;flex-wrap:wrap;align-items:center}
 small{color:#a1a1aa}
+.hubfoot{margin:28px 0 8px;text-align:center}
+.community{display:inline-block;background:#7c3aed;color:#fff;font-weight:800;padding:13px 34px;border-radius:999px}
 """
 
 
 _HUB_COVER_JS = """<script>
-// Lazy covers: at most 4 loads at once. A cover video stays
-// transparent over the gradient placeholder until a real frame
-// is seeked/paused, so a failed/>20MB stream never shows pure
-// black. Cards proven <60s are hidden (old unknown videos).
+// Fast covers: up to 8 loads at once, on/near-screen cards
+// first (1000px lookahead), a card shows its frame as soon as
+// first data lands (seek refines it after), and a cover that
+// fails (>20MB / unavailable) hides its whole card instead of
+// leaving a black box. Stored thumbnails that fail fall back
+// to the stream cover. Placeholder shows instantly meanwhile.
 (function(){var q=[],active=0;
-function pump(){while(active<4&&q.length){var v=q.shift();active++;
+function pump(){while(active<8&&q.length){var v=q.shift();active++;
 var done=false;function fin(ok){if(done)return;done=true;
-if(ok){try{v.pause();}catch(e){}v.classList.add('ready');}
-else{v.remove();}
+if(ok){v.classList.add('ready');}
+else{var c=v.closest('.card');if(c)c.style.display='none';v.remove();}
 active--;pump();}
-var seekTimer=null;
 v.addEventListener('loadedmetadata',function(){
 if(v.duration&&isFinite(v.duration)&&v.duration<60){
-var c=v.closest('.card');if(c)c.style.display='none';fin(false);return;}
+var c=v.closest('.card');if(c)c.style.display='none';fin(false);}});
+v.addEventListener('loadeddata',function(){fin(true);
 var t=1;if(v.duration&&isFinite(v.duration))
 t=Math.min(1,Math.max(0.1,v.duration/2));
-try{v.currentTime=t;}catch(e){fin(true);return;}
-seekTimer=setTimeout(function(){fin(v.readyState>=2);},4000);});
-v.addEventListener('seeked',function(){
-if(seekTimer)clearTimeout(seekTimer);fin(true);});
-v.addEventListener('loadeddata',function(){
-if(!seekTimer)seekTimer=setTimeout(function(){fin(true);},2500);});
+try{if(Math.abs(v.currentTime-t)>0.05)v.currentTime=t;}catch(e){}
+try{v.pause();}catch(e){}});
 v.addEventListener('error',function(){fin(false);},true);
-setTimeout(function(){fin(v.readyState>=2);},15000);
+setTimeout(function(){fin(v.readyState>=2);},8000);
 v.preload='metadata';v.muted=true;v.playsInline=true;
+try{v.fetchPriority='high';}catch(e){}
 v.src=v.dataset.src;try{v.load();}catch(e){}}}
 var io=('IntersectionObserver' in window)?new IntersectionObserver(
 function(es){es.forEach(function(e){if(e.isIntersecting){
 io.unobserve(e.target);q.push(e.target);pump();}});},
-{rootMargin:'300px'}):null;
+{rootMargin:'1000px'}):null;
+function thumbFallback(im){if(im.dataset.hubFb)return;
+im.dataset.hubFb='1';var src=im.dataset.fallback;
+var th=im.closest('.thumb');im.remove();
+if(!src||!th)return;var vd=document.createElement('video');
+vd.className='cover';vd.muted=true;vd.playsInline=true;
+vd.preload='metadata';vd.dataset.src=src;
+th.appendChild(vd);
+window.hubInitCovers(th);}
 window.hubInitCovers=function(root){
-(root||document).querySelectorAll('video.cover[data-src]').forEach(
+root=root||document;
+root.querySelectorAll('img.thumbimg[data-fallback]').forEach(
+function(im){if(im.dataset.hubBound)return;im.dataset.hubBound='1';
+im.addEventListener('error',function(){thumbFallback(im);});
+if(im.complete&&im.naturalWidth===0)thumbFallback(im);});
+var vids=[];
+root.querySelectorAll('video.cover[data-src]').forEach(
 function(v){if(v.dataset.hubQueued)return;v.dataset.hubQueued='1';
-if(io)io.observe(v);else{q.push(v);pump();}});};
+vids.push(v);});
+vids.sort(function(a,b){
+return a.getBoundingClientRect().top-b.getBoundingClientRect().top;});
+vids.forEach(function(v){
+var r=v.getBoundingClientRect();
+if(!io||r.top<window.innerHeight*1.5){q.push(v);}
+else io.observe(v);});
+pump();};
 document.addEventListener('DOMContentLoaded',function(){
 window.hubInitCovers(document);});})();
 </script>"""
 
 
-def _hub_page(title, body):
+def _hub_page(title, body, footer=False):
     return (
         "<!doctype html><html lang=\"bn\"><head><meta charset=\"utf-8\">"
         "<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">"
@@ -4472,17 +4604,26 @@ def _hub_page(title, body):
         "<form class=\"search\" action=\"/hub\" method=\"get\">"
         "<input name=\"q\" placeholder=\"ভিডিও খুঁজুন...\" style=\"flex:1\">"
         "<button>খুঁজুন</button></form>"
-        "</header><main>%s</main>"
-        % (html.escape(title), _HUB_CSS, body)
+        "</header><main>%s%s</main>"
+        % (html.escape(title), _HUB_CSS, body,
+           _hub_footer() if footer else "")
         + _HUB_COVER_JS + "</body></html>")
 
 
-def _hub_card(item):
+def _hub_card(item, eager=False):
     key = _urlparse.quote(item["key"], safe="")
     if item.get("thumb_file_id"):
-        cover = ('<img loading="lazy" alt="" '
-                 'src="/hub/thumb/%s" '
-                 'onerror="this.remove()">' % key)
+        fallback = ""
+        if item.get("url"):
+            fallback = ' data-fallback="%s"' % html.escape(
+                item["url"], quote=True)
+        elif item.get("file_id"):
+            fallback = ' data-fallback="/hub/stream/%s"' % key
+        cover = ('<img class="thumbimg" loading="%s" '
+                 'fetchpriority="%s" decoding="async" alt="" '
+                 'src="/hub/thumb/%s"%s>'
+                 % ("eager" if eager else "lazy",
+                    "high" if eager else "auto", key, fallback))
     elif item.get("url"):
         cover = ('<video class="cover" muted playsinline '
                  'preload="metadata" data-src="%s"></video>'
@@ -4512,6 +4653,58 @@ def _hub_card(item):
            dur))
 
 
+def _hub_load_more_script(grid_id, q="", exclude=""):
+    """Load-more button script shared by home and watch pages.
+
+    Appends the next 24 oldest-first videos from
+    /hub/api/videos (page 1, 2, ...) into the grid, building
+    cards exactly like the home page (stored thumbnail, else
+    lazy stream cover over the gradient placeholder), and
+    removes the button when the API reports no more videos.
+    `exclude` drops one key (the video being watched) from
+    every page so it never reappears in related videos."""
+    return """<script>
+let page=1;const q=%s;const exclude=%s;
+const btn=document.getElementById('more');
+const shown=new Set();
+if(exclude)shown.add(exclude);
+document.querySelectorAll('#'+%s+' a.card').forEach(function(a){
+try{shown.add(decodeURIComponent(
+a.getAttribute('href').split('/hub/watch/')[1]||''));}
+catch(e){}});
+if(btn)btn.onclick=async()=>{btn.disabled=true;
+try{
+const r=await fetch('/hub/api/videos?page='+page
++'&q='+encodeURIComponent(q)
++(exclude?'&exclude='+encodeURIComponent(exclude):''));
+const d=await r.json();const g=document.getElementById(%s);
+for(const v of d.videos){if(shown.has(v.key))continue;
+shown.add(v.key);const a=document.createElement('a');
+a.className='card';a.href='/hub/watch/'+encodeURIComponent(v.key);
+a.innerHTML='<div class="thumb"><span class="ph">▶<small></small></span></div><div class="t"></div><div class="meta">👁 '+v.views+'</div>';
+var ini=(v.title||'').match(/[A-Za-z0-9]/);
+a.querySelector('.ph small').textContent=ini?ini[0].toUpperCase():'SM';
+a.querySelector('.t').textContent=v.title;
+var th=a.querySelector('.thumb');
+if(v.has_thumb){var im=document.createElement('img');
+im.className='thumbimg';im.loading='eager';im.decoding='async';
+try{im.fetchPriority='high';}catch(e){}
+im.src='/hub/thumb/'+encodeURIComponent(v.key);
+if(v.has_stream)im.dataset.fallback=
+'/hub/stream/'+encodeURIComponent(v.key);
+th.appendChild(im);}
+else if(v.has_stream){var vd=document.createElement('video');
+vd.className='cover';vd.muted=true;vd.playsInline=true;
+vd.preload='metadata';
+vd.dataset.src='/hub/stream/'+encodeURIComponent(v.key);
+th.appendChild(vd);}
+g.appendChild(a);if(window.hubInitCovers)window.hubInitCovers(a);}
+page++;btn.disabled=false;if(!d.has_more)btn.remove();
+}catch(e){btn.disabled=false;}};
+</script>""" % (json.dumps(q), json.dumps(exclude),
+                 json.dumps(grid_id), json.dumps(grid_id))
+
+
 def _hub_home():
     q = (request.args.get("q") or "").strip().lower()
     items = _hub_items()
@@ -4525,34 +4718,13 @@ def _hub_home():
         + _hub_ad_html(ads, 0)
         + "<p>মোট <b>%s</b>টা ভিডিও — আগেরগুলো আগে</p>" % total
         + '<div class="grid" id="grid">'
-        + "".join(_hub_card(i) for i in first) + "</div>"
+        + "".join(_hub_card(i, eager=(n < 8))
+             for n, i in enumerate(first)) + "</div>"
         + _hub_ad_html(ads, 1)
         + ('<button class="more" id="more">আরো ভিডিও দেখুন</button>'
            if total > 24 else "")
-        + """<script>
-let page=1;const q=%s;const btn=document.getElementById('more');
-if(btn)btn.onclick=async()=>{btn.disabled=true;
-const r=await fetch('/hub/api/videos?page='+page+'&q='+encodeURIComponent(q));
-const d=await r.json();const g=document.getElementById('grid');
-for(const v of d.videos){const a=document.createElement('a');
-a.className='card';a.href='/hub/watch/'+encodeURIComponent(v.key);
-a.innerHTML='<div class="thumb"><span class="ph">▶<small></small></span></div><div class="t"></div><div class="meta">👁 '+v.views+'</div>';
-var ini=(v.title||'').match(/[A-Za-z0-9]/);
-a.querySelector('.ph small').textContent=ini?ini[0].toUpperCase():'SM';
-a.querySelector('.t').textContent=v.title;
-var th=a.querySelector('.thumb');
-if(v.has_thumb){var im=document.createElement('img');im.loading='lazy';
-im.src='/hub/thumb/'+encodeURIComponent(v.key);
-im.onerror=function(){im.remove();};th.appendChild(im);}
-else if(v.has_stream){var vd=document.createElement('video');
-vd.className='cover';vd.muted=true;vd.playsInline=true;
-vd.preload='metadata';
-vd.dataset.src='/hub/stream/'+encodeURIComponent(v.key);
-th.appendChild(vd);}
-g.appendChild(a);if(window.hubInitCovers)window.hubInitCovers(a);}
-page++;btn.disabled=false;if(!d.has_more)btn.remove();};
-</script>""" % json.dumps(q))
-    return _hub_page("ভিডিও", body), 200
+        + _hub_load_more_script("grid", q=q))
+    return _hub_page("ভিডিও", body, footer=True), 200
 
 
 def _hub_api_videos():
@@ -4561,7 +4733,10 @@ def _hub_api_videos():
     except ValueError:
         page = 0
     q = (request.args.get("q") or "").strip().lower()
+    exclude = (request.args.get("exclude") or "").strip()
     items = _hub_items()
+    if exclude:
+        items = [i for i in items if i["key"] != exclude]
     if q:
         items = [i for i in items if q in i["title"].lower()]
     start = page * 24
@@ -4587,20 +4762,22 @@ def _hub_find(key):
 
 def _hub_watch(key):
     item = _hub_find(_urlparse.unquote(key))
-    if not item or item["hidden"]:
+    if (not item or item["hidden"]
+            or (item.get("file_size") or 0) > _HUB_MAX_BYTES
+            or item["key"] in _hub_oversize_keys):
         return _hub_page("পাওয়া যায়নি", "<p>ভিডিওটা পাওয়া যায়নি।</p>"), 404
     ads = _hub_ads()
     if item["url"]:
         src = html.escape(item["url"], quote=True)
     else:
         src = "/hub/stream/" + _urlparse.quote(item["key"], safe="")
-    related = [i for i in _hub_items() if i["key"] != item["key"]][:12]
+    related_all = [i for i in _hub_items()
+                   if i["key"] != item["key"]]
+    related = related_all[:24]
     poster = ""
     if item.get("thumb_file_id"):
         poster = ' poster="/hub/thumb/%s"' % _urlparse.quote(
             item["key"], safe="")
-    bot_link = os.environ.get(
-        "BOT_LINK", "https://t.me/sm_easy_earn_bot")
     # 5-second labelled ad gate, sized like the player; clicking
     # the ad is optional, never required. The banner script is
     # emitted once on this page (below-the-title slot is a link).
@@ -4615,11 +4792,8 @@ def _hub_watch(key):
           'preload="metadata" src="%s"%s '
           'style="display:none"></video>' % (src, poster)
         + '<div class="playfail" id="playfail" style="display:none">'
-          '<p>এই ভিডিওটা ওয়েবসাইটে চালানো যাচ্ছে না। বড় ভিডিও '
-          '(২০ MB-এর বেশি) Telegram-এর সীমার কারণে ওয়েবসাইটে '
-          'চলে না।</p><p><a href="%s" target="_blank" '
-          'rel="noopener">বটে গিয়ে ভিডিওটা দেখুন ▶</a></p></div>'
-          % html.escape(bot_link, quote=True)
+          '<p>ভিডিওটা পাওয়া যায়নি।</p>'
+          '<p><a href="/hub">ওয়েবসাইটে ফিরুন ▶</a></p></div>'
         + """<script>(function(){var n=5;
 var c=document.getElementById('adcount');
 var b=document.getElementById('adskip');
@@ -4627,6 +4801,7 @@ var v=document.getElementById('player');
 var fail=document.getElementById('playfail');
 var failed=false;
 function showFail(){if(failed)return;failed=true;
+var g=document.getElementById('adgate');if(g)g.remove();
 v.style.display='none';fail.style.display='';}
 v.addEventListener('error',showFail,true);
 var t=setInterval(function(){n--;if(c)c.textContent=Math.max(n,0);
@@ -4643,45 +4818,100 @@ showFail();},12000);};})();</script>""")
         + "<h2>%s</h2><p class=\"meta\">👁 %s</p>"
         % (html.escape(item["title"]), item["views"])
         + _hub_ad_html(ads, 1)
-        + "<h3>আরো ভিডিও</h3><div class=\"grid\">"
-        + "".join(_hub_card(i) for i in related) + "</div>")
-    return _hub_page(item["title"], body), 200
+        + "<h3>আরো ভিডিও</h3><div class=\"grid\" id=\"related-grid\">"
+        + "".join(_hub_card(i, eager=(n < 4))
+             for n, i in enumerate(related)) + "</div>"
+        + ('<button class="more" id="more">আরো ভিডিও দেখুন</button>'
+           if len(related_all) > 24 else "")
+        + _hub_load_more_script("related-grid",
+                                exclude=item["key"]))
+    return _hub_page(item["title"], body, footer=True), 200
+
+
+def _hub_telegram_file_info(file_id):
+    """(file_path, file_size) via getFile, cached 1 hour.
+
+    Concurrent cover requests for one file share a single
+    getFile call (per-file lock). A getFile refusal (file too
+    big for the Bot API / unavailable) is cached as ("", size)
+    so oversize videos are not re-checked on every view;
+    transient network errors are not cached."""
+    now = time.time()
+    with _hub_file_path_lock:
+        cached = _hub_file_info_cache.get(file_id)
+        if cached and now - cached[2] < 3600:
+            return cached[0], cached[1]
+        lock = _hub_file_locks.setdefault(file_id, threading.Lock())
+    with lock:
+        now = time.time()
+        with _hub_file_path_lock:
+            cached = _hub_file_info_cache.get(file_id)
+            if cached and now - cached[2] < 3600:
+                return cached[0], cached[1]
+        url = ("https://api.telegram.org/bot" + BOT_TOKEN
+               + "/getFile?file_id="
+               + _urlparse.quote(file_id, safe=""))
+        with urllib.request.urlopen(url, timeout=15) as resp:
+            data = json.loads(resp.read().decode())
+        result = data.get("result") or {}
+        path = result.get("file_path") or ""
+        size = result.get("file_size")
+        if not data.get("ok") or not path:
+            size = size or (_HUB_MAX_BYTES + 1)
+            with _hub_file_path_lock:
+                _hub_file_info_cache[file_id] = ("", size, now)
+                _hub_oversize_file_ids.add(file_id)
+            return "", size
+        with _hub_file_path_lock:
+            _hub_file_info_cache[file_id] = (path, size, now)
+        return path, size
 
 
 def _hub_telegram_file_path(file_id):
-    now = time.time()
-    with _hub_file_path_lock:
-        cached = _hub_file_path_cache.get(file_id)
-        if cached and now - cached[1] < 3600:
-            return cached[0]
-    url = ("https://api.telegram.org/bot" + BOT_TOKEN
-           + "/getFile?file_id=" + _urlparse.quote(file_id, safe=""))
-    with urllib.request.urlopen(url, timeout=30) as resp:
-        data = json.loads(resp.read().decode())
-    if not data.get("ok"):
-        raise RuntimeError("getFile failed")
-    path = (data.get("result") or {}).get("file_path") or ""
+    path, _size = _hub_telegram_file_info(file_id)
     if not path:
-        raise RuntimeError("getFile: no file_path")
-    with _hub_file_path_lock:
-        _hub_file_path_cache[file_id] = (path, now)
+        raise RuntimeError("getFile failed")
     return path
 
 
 def _hub_thumb(key):
     item = _hub_find(_urlparse.unquote(key))
     if (not item or item["hidden"]
+            or (item.get("file_size") or 0) > _HUB_MAX_BYTES
+            or item["key"] in _hub_oversize_keys
             or not item.get("thumb_file_id") or not BOT_TOKEN):
         return "not found", 404
-    return _hub_proxy_file(item["thumb_file_id"], "image/jpeg")
+    return _hub_proxy_file(item["thumb_file_id"], "image/jpeg",
+                           cache_control="public, max-age=86400",
+                           timeout=20)
 
 
 def _hub_proxy_file(file_id, default_type, force_type=False,
-                    error_status=404, error_text="not found"):
+                    error_status=404, error_text="not found",
+                    max_bytes=None, on_oversize=None,
+                    cache_control="private, max-age=3600",
+                    timeout=60):
+    etag = '"%s"' % _hashlib.sha256(
+        file_id.encode()).hexdigest()[:24]
+    if (not request.headers.get("Range")
+            and request.headers.get("If-None-Match") == etag):
+        resp = Response(b"", status=304)
+        resp.headers["ETag"] = etag
+        resp.headers["Cache-Control"] = cache_control
+        return resp
     try:
-        path = _hub_telegram_file_path(file_id)
+        path, size = _hub_telegram_file_info(file_id)
     except Exception as exc:
         logger.warning("hub proxy getFile failed: %s", exc)
+        return error_text, error_status
+    if max_bytes and (not path or (size or 0) > max_bytes):
+        if on_oversize:
+            try:
+                on_oversize(size)
+            except Exception:
+                pass
+        return "", 410
+    if not path:
         return error_text, error_status
     upstream_url = ("https://api.telegram.org/file/bot" + BOT_TOKEN
                     + "/" + path)
@@ -4693,7 +4923,7 @@ def _hub_proxy_file(file_id, default_type, force_type=False,
     req = urllib.request.Request(upstream_url, headers=headers,
                                  method=method)
     try:
-        upstream = urllib.request.urlopen(req, timeout=60)
+        upstream = urllib.request.urlopen(req, timeout=timeout)
     except Exception as exc:
         logger.warning("hub proxy upstream failed: %s", exc)
         return error_text, 502
@@ -4702,7 +4932,7 @@ def _hub_proxy_file(file_id, default_type, force_type=False,
     def generate():
         try:
             while True:
-                chunk = upstream.read(65536)
+                chunk = upstream.read(262144)
                 if not chunk:
                     break
                 yield chunk
@@ -4723,7 +4953,8 @@ def _hub_proxy_file(file_id, default_type, force_type=False,
         ctype = default_type
     resp.headers["Content-Type"] = ctype
     resp.headers["Accept-Ranges"] = "bytes"
-    resp.headers["Cache-Control"] = "private, max-age=3600"
+    resp.headers["Cache-Control"] = cache_control
+    resp.headers["ETag"] = etag
     if method == "HEAD":
         try:
             upstream.close()
@@ -4736,12 +4967,14 @@ def _hub_stream(key):
     item = _hub_find(_urlparse.unquote(key))
     if not item or item["hidden"] or not item["file_id"] or not BOT_TOKEN:
         return "not found", 404
+    if (item.get("file_size") or 0) > _HUB_MAX_BYTES:
+        _hub_mark_oversize(item, item.get("file_size"))
+        return "", 410
     return _hub_proxy_file(
         item["file_id"], "video/mp4", force_type=True,
-        error_status=502,
-        error_text=("ভিডিওটা এখন চালানো যাচ্ছে না। Telegram Bot API "
-                    "দিয়ে ২০ MB-এর বেশি ফাইল নামানো যায় না, তাই "
-                    "বড় ভিডিও ওয়েবসাইটে নাও চলতে পারে।"))
+        error_status=410, error_text="",
+        max_bytes=_HUB_MAX_BYTES,
+        on_oversize=lambda size: _hub_mark_oversize(item, size))
 
 
 def _hub_admin_cookie_value():
@@ -4788,7 +5021,16 @@ def _hub_admin():
         action = request.form.get("action", "")
         try:
             _hub_tables()
-            if action == "add":
+            if action == "community":
+                link = (request.form.get("community_link")
+                        or "").strip()[:500]
+                if link and not (
+                        link.startswith(
+                            ("https://", "http://", "tg://"))
+                        and " " not in link):
+                    link = ""
+                _hub_setting_set("community_link", link)
+            elif action == "add":
                 _local_execute(
                     "INSERT INTO hub_videos (title, url, file_id, added_at) "
                     "VALUES (?, ?, ?, ?)",
@@ -4826,6 +5068,7 @@ def _hub_admin():
                         (key, title, hidden))
         except Exception as exc:
             logger.warning("hub admin action failed: %s", exc)
+        _hub_items_invalidate()
         resp = Response("", status=302)
         resp.headers["Location"] = "/hub/admin"
         return resp
@@ -4855,7 +5098,19 @@ def _hub_admin():
         '<input name="url" placeholder="সরাসরি ভিডিও লিংক (থাকলে)">'
         '<input name="file_id" placeholder="Telegram file_id (থাকলে)">'
         '<button>ওয়েবসাইটে ভিডিও যোগ করুন</button></form>'
-        "<h3>সবশেষ ১০০টা ভিডিও</h3>" + "".join(rows))
+        '<form class="box" method="post">'
+        '<input type="hidden" name="action" value="community">'
+        '<label>Community বাটনের লিংক</label>'
+        '<input name="community_link" '
+        'placeholder="https://t.me/..." value="%s">'
+        '<button>Community লিংক সেভ করুন</button>'
+        '<small>লিংক বসালে ওয়েবসাইটের নিচে Community বাটন '
+        'দেখাবে; খালি রেখে সেভ করলে বাটন লুকিয়ে যাবে। '
+        'এই সেটিং ওয়েবসাইটের লোকাল জায়গায় থাকে, restart/'
+        'redeploy হলে হারাতে পারে — তখন আবার বসাতে হবে।</small>'
+        '</form>'
+        % html.escape(_hub_community_link(), quote=True)
+        + "<h3>সবশেষ ১০০টা ভিডিও</h3>" + "".join(rows))
     return _hub_page("Admin", body), 200
 
 
