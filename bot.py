@@ -515,6 +515,8 @@ _db_pool_rr = 0
 _videos_cache = None      # get_all_videos()-এর সারি, None = ক্যাশ খালি
 _ad_links_cache = None    # get_ad_links()-এর সারি, None = ক্যাশ খালি
 _seen_users = {}          # user_id -> (username, first_name) লেখা হয়ে গেছে
+_turso_user_ids = set()   # Turso user list-এ আছে বলে জানা id (আবার লেখা নয়)
+_turso_user_ids_loaded = False
 _blocked_users = set()    # বট ব্লক করেছে — broadcast/notify এদের কাছে আর যাবে না
 
 
@@ -541,55 +543,36 @@ def _is_network_error(exc):
 
 
 def mark_users_blocked(user_ids):
-    """ব্লক করা ইউজারদের DB-তে চিহ্নিত করো (একটাই কানেকশন, ব্যাচে)।
-
-    পরের broadcast/notify থেকে এরা বাদ যাবে, তাই প্রতিবার
-    Forbidden খেয়ে লগ ভরবে না। ইউজার আবার বটে এলে
-    track_user নিজে থেকেই চিহ্ন তুলে দেবে। থ্রেড থেকে ডাকো।
-    """
+    """ব্লক চিহ্ন শুধু মেমরি + লোকাল ফাইলে (2027-01-01 write
+    reduction): Turso-তে শুধু user list, video list আর ad
+    link থাকবে; blocked হিসাব restart-এ হারালেও সমস্যা নেই।
+    থ্রেড থেকে ডাকো।"""
     ids = [int(u) for u in dict.fromkeys(user_ids) if u and int(u) > 0]
     if not ids:
         return 0
     _blocked_users.update(ids)
-    if _turso_write_blocked:
+    try:
         with _local_lock:
             lc = _local_conn_get()
             lc.executemany(
-                "INSERT INTO users (user_id, blocked) VALUES (?, 1) "
-                "ON CONFLICT(user_id) DO UPDATE SET blocked = 1",
-                [(i,) for i in ids])
+                "INSERT OR IGNORE INTO local_blocked_users "
+                "(user_id) VALUES (?)", [(i,) for i in ids])
             lc.commit()
-        return len(ids)
-    conn = db_connect()
-    try:
-        for i in range(0, len(ids), 100):
-            chunk = ids[i:i + 100]
-            marks = ",".join("?" for _ in chunk)
-            try:
-                conn.execute(
-                    f"UPDATE users SET blocked = 1 WHERE user_id IN ({marks})",
-                    chunk,
-                )
-            except Exception:
-                # পুরনো DB-তে কলাম না থাকলে যোগ করে আবার চেষ্টা।
-                try:
-                    conn.execute(
-                        "ALTER TABLE users ADD COLUMN "
-                        "blocked INTEGER NOT NULL DEFAULT 0")
-                    conn.commit()
-                    conn.execute(
-                        f"UPDATE users SET blocked = 1 "
-                        f"WHERE user_id IN ({marks})", chunk)
-                except Exception as exc:
-                    logger.warning("mark blocked failed: %s", exc)
-                    return 0
-        conn.commit()
     except Exception as exc:
-        logger.warning("mark blocked failed: %s", exc)
-        return 0
-    finally:
-        conn.close()
+        logger.warning("mark blocked local failed: %s", exc)
     return len(ids)
+
+
+def _forget_blocked_local(user_id):
+    _blocked_users.discard(user_id)
+    try:
+        _local_execute(
+            "DELETE FROM local_blocked_users WHERE user_id = ?",
+            (int(user_id),))
+    except Exception:
+        pass
+
+
 _blocked_mark_queue = set()
 _blocked_mark_lock = threading.Lock()
 _blocked_mark_worker_started = False
@@ -637,7 +620,9 @@ _panel_cache_lock = threading.Lock()
 _panel_refreshing = False
 _admin_screen_cache = {}  # key -> (text, markup): videos:0/adlinks/admins
 _cached_user_count = None  # stats refresh থেকে, notify confirm-এর জন্য
-_pending_view_ids = []  # ভিউ জমিয়ে একবারে লেখা হয়
+_pending_view_ids = []  # ভিউ মেমরিতে জমে, ৫ মিনিটে local-এ flush
+_views_pending_since = 0.0
+VIEW_FLUSH_SECONDS = 300
 _video_pos = {}       # video_id -> _videos_cache-এ অবস্থান (O(1) খোঁজা)
 _video_unique = {}    # file_unique_id -> (id, title)
 _total_views_cache = None  # মোট ভিউ, প্রতি চাপে ৪০০০ সারি যোগ নয়
@@ -848,6 +833,30 @@ def _load_ad_links_paginated(chunk=1000):
         chunk=chunk)
 
 
+def _apply_local_view_deltas():
+    """Cache-এর view = Turso ভিত্তি + লোকাল delta + মেমরির
+    জমা ভিউ। ভিউ Turso-তে লেখা হয় না, তাই refresh-এ
+    delta আবার যোগ না করলে stats-এর ভিউ কমে যেত।"""
+    global _videos_cache
+    if _videos_cache is None:
+        return
+    deltas = {}
+    try:
+        for vid, delta in _local_rows(
+                "SELECT video_id, delta FROM local_view_deltas"):
+            deltas[int(vid)] = deltas.get(int(vid), 0) + int(delta or 0)
+    except Exception:
+        pass
+    for vid in list(_pending_view_ids):
+        deltas[int(vid)] = deltas.get(int(vid), 0) + 1
+    if not deltas:
+        return
+    _videos_cache = [
+        (r[0], r[1], r[2], (r[3] or 0) + deltas.get(int(r[0]), 0),
+         r[4], r[5]) if int(r[0]) in deltas else r
+        for r in _videos_cache]
+
+
 def _load_videos_cache_sync(force=False):
     """ভিডিও cache থ্রেডে সরাসরি ভরো (preload/stats/backup)।
     HTTP paginated read; ব্যর্থ হলে পুরনো cache অক্ষত থাকে,
@@ -893,8 +902,9 @@ def _load_videos_cache_sync(force=False):
                 return _videos_cache
             raise _CacheNotReady("turso unreachable")
         _videos_cache = rows
-        _rebuild_video_index()
         _merge_local_videos()
+        _apply_local_view_deltas()
+        _rebuild_video_index()
         return _videos_cache
 
 
@@ -1517,6 +1527,9 @@ def _local_conn_get():
         conn.execute(
             "CREATE TABLE IF NOT EXISTS local_meta ("
             "key TEXT PRIMARY KEY, value TEXT)")
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS local_blocked_users ("
+            "user_id INTEGER PRIMARY KEY)")
         conn.commit()
         _local_conn = conn
     return _local_conn
@@ -1550,17 +1563,25 @@ def _local_meta_set(key, value):
 
 
 def _is_local_routed_sql(sql):
-    """pending_deletes/broadcast_messages সবসময় লোকাল (Turso লেখা
-    বাঁচাতে — এ দুটোই quota-র বড় খরচ ছিল)। Write-blocked থাকলে
-    সব লেখাই লোকাল queue-তে। Sync চলাকালে routing বন্ধ।"""
-    if _syncing_to_turso:
-        return False
+    """Turso-তে শুধু user list, video list, ad links
+    (2027-01-01): pending_deletes/broadcast_messages সবসময়
+    লোকাল (sync চললেও), settings-এর লেখা লোকাল (পড়া
+    Turso থেকে আসে, লোকাল মান তার ওপরে বসে — পুরনো
+    settings/extra admin প্রথম চালুতে হারায় না)।
+    Write-blocked থাকলে user/video/ad লেখাও লোকাল queue-তে;
+    sync চলাকালে সেই queue-র লেখা Turso-তে যায়।"""
     text = str(sql).upper()
     if "PENDING_DELETES" in text or "BROADCAST_MESSAGES" in text:
         return True
-    if _turso_write_blocked and text.lstrip().startswith(
-            ("INSERT", "UPDATE", "DELETE", "REPLACE",
-             "CREATE", "ALTER", "DROP")):
+    stripped = text.lstrip()
+    is_write = stripped.startswith(
+        ("INSERT", "UPDATE", "DELETE", "REPLACE",
+         "CREATE", "ALTER", "DROP"))
+    if is_write and "SETTINGS" in text and not _syncing_to_turso:
+        return True
+    if _syncing_to_turso:
+        return False
+    if _turso_write_blocked and is_write:
         return True
     return False
 
@@ -1674,6 +1695,12 @@ def _merge_local_users():
         _seen_users.setdefault(uid, (username or "", first_name or ""))
         if blocked:
             _blocked_users.add(uid)
+    try:
+        for (uid,) in _local_rows(
+                "SELECT user_id FROM local_blocked_users"):
+            _blocked_users.add(int(uid))
+    except Exception:
+        pass
     if _user_ids_cache is not None:
         _user_ids_cache = _union_user_ids(_user_ids_cache)
         _cached_user_count = len(_user_ids_cache)
@@ -1983,10 +2010,14 @@ def _populate_user_caches(rows, recent=None):
     rows: (user_id, username, first_name, blocked) ASC।"""
     global _cached_user_count, _user_ids_cache, _user_ids_cache_at
     global _recent_users_cache, _recent_users_cache_at
+    global _turso_user_ids_loaded
     for uid, username, first_name, blocked in rows:
         _seen_users.setdefault(uid, (username or "", first_name or ""))
         if blocked:
             _blocked_users.add(uid)
+    if rows:
+        _turso_user_ids.update(int(r[0]) for r in rows)
+        _turso_user_ids_loaded = True
     # Refresh-এ আগের cache/মেমরির নতুন user ফেলে দিও না —
     # Turso তালিকায় না থাকলেও লোকাল/মেমরিতে থাকা user
     # export/stats থেকে বাদ পড়বে না।
@@ -2002,40 +2033,59 @@ def _populate_user_caches(rows, recent=None):
 
 
 def _migrate_local_tables():
-    """Turso-র pending_deletes + শেষ broadcast refs একবার লোকালে
-    আনো, যাতে অটো-ডিলিট/শেষ broadcast মোছা আগের মতোই চলে।"""
-    global _syncing_to_turso
+    """Turso-র পুরনো pending_deletes + শেষ broadcast refs
+    একবার লোকালে আনো (HTTP read-এ; pending হিসাব এখন
+    সবসময় লোকাল, Turso-তে আর লেখা হয় না)।"""
     try:
         if _local_meta_get("turso_pending_migrated"):
             return
     except Exception:
         return
-    _syncing_to_turso = True
-    try:
-        conn = db_connect()
+    if not (TURSO_DATABASE_URL and TURSO_AUTH_TOKEN):
+        # Turso নেই: লোকাল ফাইলই আসল, আনার কিছু নেই।
         try:
-            rows = _fetch_all_chunked(conn.execute(
-                "SELECT chat_id, message_id, delete_at "
-                "FROM pending_deletes"), chunk=1000)
-            brow = conn.execute(
-                "SELECT MAX(batch_id) FROM broadcast_messages"
-            ).fetchone()
-            refs = []
-            if brow and brow[0] is not None:
-                refs = conn.execute(
-                    "SELECT batch_id, chat_id, message_id "
-                    "FROM broadcast_messages WHERE batch_id = ?",
-                    (brow[0],)).fetchall()
-        finally:
-            conn.close()
-        if not _db_authoritative():
-            return
+            _local_meta_set("turso_pending_migrated", "1")
+        except Exception:
+            pass
+        return
+    try:
+        rows = []
+        last = None
+        while True:
+            if last is None:
+                part = _turso_http_read(
+                    "SELECT chat_id, message_id, delete_at "
+                    "FROM pending_deletes "
+                    "ORDER BY chat_id, message_id LIMIT 1000"
+                ).fetchall()
+            else:
+                part = _turso_http_read(
+                    "SELECT chat_id, message_id, delete_at "
+                    "FROM pending_deletes WHERE "
+                    "(chat_id, message_id) > (?, ?) "
+                    "ORDER BY chat_id, message_id LIMIT 1000",
+                    last).fetchall()
+            if not part:
+                break
+            rows.extend(tuple(r) for r in part)
+            last = (part[-1][0], part[-1][1])
+            if len(part) < 1000:
+                break
+        brow = _turso_http_read(
+            "SELECT MAX(batch_id) FROM broadcast_messages"
+        ).fetchall()
+        refs = []
+        if brow and brow[0][0] is not None:
+            refs = _turso_http_read(
+                "SELECT batch_id, chat_id, message_id "
+                "FROM broadcast_messages WHERE batch_id = ?",
+                (brow[0][0],)).fetchall()
         with _local_lock:
             lc = _local_conn_get()
             lc.executemany(
                 "INSERT OR IGNORE INTO pending_deletes "
                 "(chat_id, message_id, delete_at) VALUES (?, ?, ?)",
-                [tuple(r) for r in rows])
+                rows)
             lc.executemany(
                 "INSERT INTO broadcast_messages VALUES (?, ?, ?)",
                 [tuple(r) for r in refs])
@@ -2046,8 +2096,6 @@ def _migrate_local_tables():
             len(rows), len(refs))
     except Exception as exc:
         logger.warning("local migrate failed: %s", exc)
-    finally:
-        _syncing_to_turso = False
 
 
 def _probe_turso_write():
@@ -2099,9 +2147,13 @@ def _sync_local_to_turso():
         return
     if not (TURSO_DATABASE_URL and libsql is not None):
         return
+    try:
+        flush_pending_views()
+    except Exception:
+        pass
     _syncing_to_turso = True
-    synced = {"videos": 0, "users": 0, "settings": 0,
-              "ad_links": 0, "ops": 0, "views": 0}
+    synced = {"videos": 0, "users": 0,
+              "ad_links": 0, "ops": 0}
     try:
         conn = db_connect()
         try:
@@ -2163,6 +2215,24 @@ def _sync_local_to_turso():
             plain = [r for r in urows if not r[3] and not r[4]]
             named = [r for r in urows if r[3]]
             blocked_only = [r for r in urows if not r[3] and r[4]]
+            # Blocked চিহ্ন Turso-তে যাবে না: লোকাল blocked
+            # তালিকায় সরিয়ে রাখো, তারপর local user queue
+            # থেকে সারি মুছতে পারবে।
+            if blocked_only:
+                with _local_lock:
+                    lc = _local_conn_get()
+                    lc.executemany(
+                        "INSERT OR IGNORE INTO "
+                        "local_blocked_users (user_id) VALUES (?)",
+                        [(int(r[0]),) for r in blocked_only])
+                    lc.commit()
+                _blocked_users.update(
+                    int(r[0]) for r in blocked_only)
+            if _turso_user_ids_loaded:
+                plain = [r for r in plain
+                         if int(r[0]) not in _turso_user_ids]
+                named = [r for r in named
+                         if int(r[0]) not in _turso_user_ids]
             for k in range(0, len(plain), 100):
                 chunk = plain[k:k + 100]
                 marks = ",".join("( ? )" for _ in chunk)
@@ -2176,21 +2246,17 @@ def _sync_local_to_turso():
                 flat = [v for uid, un, fn, ja, _b in chunk
                         for v in (uid, un or "", fn or "", ja)]
                 conn.execute(
-                    "INSERT INTO users (user_id, username, "
-                    "first_name, joined_at) VALUES " + marks +
-                    " ON CONFLICT(user_id) DO UPDATE SET "
-                    "username=excluded.username, "
-                    "first_name=excluded.first_name, blocked=0",
-                    flat)
-            for uid, _un, _fn, _ja, _b in blocked_only:
-                conn.execute(
-                    "UPDATE users SET blocked = 1 "
-                    "WHERE user_id = ?", (uid,))
-            synced["users"] += len(urows)
+                    "INSERT OR IGNORE INTO users (user_id, "
+                    "username, first_name, joined_at) VALUES "
+                    + marks, flat)
+            synced["users"] += len(plain) + len(named)
             if urows:
                 conn.commit()
-                want = {int(r[0]) for r in urows
-                        if r[3] or not r[4]}
+                want = {int(r[0]) for r in plain + named}
+                if _turso_user_ids_loaded:
+                    want |= {int(r[0]) for r in urows
+                             if int(r[0]) in _turso_user_ids
+                             and (r[3] or not r[4])}
                 found = set()
                 want_list = sorted(want)
                 for k in range(0, len(want_list), 100):
@@ -2204,28 +2270,8 @@ def _sync_local_to_turso():
                     raise RuntimeError(
                         "writes are blocked: synced users "
                         "verify failed, local queue kept")
+                _turso_user_ids.update(want)
                 _local_execute("DELETE FROM users")
-            # settings
-            srows = [(k, v) for k, v in _local_rows(
-                "SELECT key, value FROM settings")
-                if k != "__write_probe"]
-            for key, value in srows:
-                conn.execute(
-                    "INSERT INTO settings (key, value) VALUES (?, ?) "
-                    "ON CONFLICT(key) DO UPDATE SET "
-                    "value = excluded.value", (key, value))
-                synced["settings"] += 1
-            if srows:
-                conn.commit()
-                for key, value in srows:
-                    chk = conn.execute(
-                        "SELECT value FROM settings WHERE key = ?",
-                        (key,)).fetchone()
-                    if not chk or str(chk[0]) != str(value):
-                        raise RuntimeError(
-                            "writes are blocked: synced settings "
-                            "verify failed, local queue kept")
-                _local_execute("DELETE FROM settings")
             # ad links
             arows = _local_rows("SELECT id, url, added_at FROM ad_links")
             for lid, url, added_at in arows:
@@ -2258,38 +2304,23 @@ def _sync_local_to_turso():
             # জমা রাখা অন্য লেখা (rename/delete ইত্যাদি)
             for oid, sql, params in _local_rows(
                     "SELECT id, sql, params FROM local_ops ORDER BY id"):
+                _op = str(sql).upper()
+                if not any(t in _op for t in
+                           ("VIDEOS", "AD_LINKS", "USERS")) or any(
+                        t in _op for t in
+                        ("SETTINGS", "PENDING_DELETES",
+                         "BROADCAST_MESSAGES")):
+                    _local_execute(
+                        "DELETE FROM local_ops WHERE id = ?", (oid,))
+                    continue
                 conn.execute(sql, tuple(json.loads(params or "[]")))
                 conn.commit()
                 _local_execute(
                     "DELETE FROM local_ops WHERE id = ?", (oid,))
                 synced["ops"] += 1
-            # ভিউ delta (ধনাত্মক id)
-            drows = _local_rows(
-                "SELECT video_id, delta FROM local_view_deltas "
-                "WHERE video_id > 0")
-            for k in range(0, len(drows), 50):
-                chunk = drows[k:k + 50]
-                cases = " ".join("WHEN ? THEN ?" for _ in chunk)
-                marks = ",".join("?" for _ in chunk)
-                flat = [v for vid, n in chunk for v in (vid, n)]
-                flat += [vid for vid, _n in chunk]
-                conn.execute(
-                    f"UPDATE videos SET views = views + "
-                    f"CASE id {cases} ELSE 0 END WHERE id IN ({marks})",
-                    flat)
-                synced["views"] += sum(n for _v, n in chunk)
-            if drows:
-                conn.commit()
-                _local_execute(
-                    "DELETE FROM local_view_deltas WHERE video_id > 0")
+            # ভিউ delta লোকালেই থাকে (৫ মিনিটে মেমরি থেকে
+            # local flush) — Turso-তে view write আর নয়।
             _last_view_sync_at = time.time()
-            # Turso-র পুরনো pending/broadcast হিসাব একবার পরিষ্কার
-            if (_local_meta_get("turso_pending_migrated")
-                    and not _local_meta_get("turso_pending_cleaned")):
-                conn.execute("DELETE FROM pending_deletes")
-                conn.execute("DELETE FROM broadcast_messages")
-                conn.commit()
-                _local_meta_set("turso_pending_cleaned", "1")
         finally:
             conn.close()
         if any(synced.values()):
@@ -2311,7 +2342,6 @@ def _local_queue_nonempty():
         row = _local_rows(
             "SELECT (SELECT COUNT(*) FROM videos WHERE id < 0) + "
             "(SELECT COUNT(*) FROM users) + "
-            "(SELECT COUNT(*) FROM settings) + "
             "(SELECT COUNT(*) FROM ad_links) + "
             "(SELECT COUNT(*) FROM local_ops)")
         return bool(row and row[0][0])
@@ -2323,20 +2353,24 @@ def _sync_loop():
     time.sleep(5)
     try:
         _migrate_local_tables()
-        if _probe_turso_write():
+        if _local_queue_nonempty() and _probe_turso_write():
             _sync_local_to_turso()
     except Exception as exc:
         logger.warning("sync loop start failed: %s", exc)
     while True:
         time.sleep(60)
         try:
+            # ভিউ মেমরি -> লোকাল, ৫ মিনিটে একবার batched।
+            if (_pending_view_ids and _views_pending_since
+                    and time.time() - _views_pending_since
+                    >= VIEW_FLUSH_SECONDS):
+                flush_pending_views()
             if _turso_write_blocked:
                 if (time.time() - _turso_write_blocked_at
                         >= TURSO_WRITE_PROBE_SECONDS):
                     if _probe_turso_write():
                         _sync_local_to_turso()
-            elif (_local_queue_nonempty()
-                    or time.time() - _last_view_sync_at >= 21600):
+            elif _local_queue_nonempty():
                 _sync_local_to_turso()
         except Exception as exc:
             logger.warning("sync loop failed: %s", exc)
@@ -2485,6 +2519,14 @@ def _track_worker():
         latest = {}
         for uid, username, first_name in batch:
             latest[uid] = (username, first_name)
+        # Turso-তে শুধু নতুন user list সারি: জানা user-এর
+        # নাম বদল/blocked তোলা Turso-তে লেখা হবে না
+        # (মেমরি cache-এই থাকবে)।
+        if _turso_user_ids_loaded:
+            latest = {uid: v for uid, v in latest.items()
+                      if int(uid) not in _turso_user_ids}
+        if not latest:
+            continue
         conn = db_connect()
         try:
             now = datetime.now().isoformat(timespec="seconds")
@@ -2495,14 +2537,12 @@ def _track_worker():
                 flat = [v for uid, (un, fn) in chunk
                         for v in (uid, un, fn, now)]
                 conn.execute(
-                    "INSERT INTO users "
+                    "INSERT OR IGNORE INTO users "
                     "(user_id, username, first_name, joined_at) "
-                    f"VALUES {marks} "
-                    "ON CONFLICT(user_id) DO UPDATE SET "
-                    "username=excluded.username, "
-                    "first_name=excluded.first_name, blocked=0",
-                    flat)
+                    f"VALUES {marks}", flat)
             conn.commit()
+            if not _turso_write_blocked:
+                _turso_user_ids.update(int(u) for u in latest)
             # মেমরি cache হালনাগাদ — broadcast-এ আবার DB query নয়।
             global _cached_user_count, _user_ids_cache
             if _user_ids_cache is not None:
@@ -2537,8 +2577,8 @@ def track_user(user):
     # কমান্ডের জবাব ডেটাবেসের জন্য অপেক্ষা করে না।
     seen_key = (user.username or "", user.first_name or "")
     if user.id in _blocked_users:
-        # ব্লক তুলে আবার এসেছে — DB-র চিহ্ন তুলতে আবার লিখতে হবে।
-        _blocked_users.discard(user.id)
+        # ব্লক তুলে আবার এসেছে — লোকাল চিহ্ন তোলো (Turso নয়)।
+        _forget_blocked_local(user.id)
         _seen_users.pop(user.id, None)
     if _seen_users.get(user.id) == seen_key:
         return
@@ -2673,6 +2713,10 @@ def get_all_user_ids(include_blocked=False):
             ids = list(_user_ids_cache)
         else:
             ids = [row[0] for row in rows]
+            if ids:
+                globals()["_turso_user_ids"].update(
+                    int(i) for i in ids)
+                globals()["_turso_user_ids_loaded"] = True
             _user_ids_cache_at = time.time()
     # Export/broadcast তালিকা সবসময় union: Turso + cache +
     # লোকাল queue + মেমরি/track queue-র নতুন user, duplicate
@@ -3321,7 +3365,10 @@ def increment_views_many(video_ids):
     ids = [int(v) for v in video_ids]
     if not ids:
         return
+    global _views_pending_since
     _bump_cached_views(ids)
+    if not _pending_view_ids:
+        _views_pending_since = time.time()
     _pending_view_ids.extend(ids)
     if len(_pending_view_ids) >= 500:
         # একটাই flush থ্রেড — জমা বাড়লেই নতুন থ্রেড নয়।
@@ -3337,14 +3384,15 @@ _views_last_flush = 0.0
 
 
 def flush_pending_views():
-    # ভিউ লোকাল delta-তে জমে; Turso-তে sync ৬ ঘণ্টায় একবার
-    # (আগে প্রতি flush-এ শত শত সারি লেখা হতো — quota খরচ)।
-    global _views_flushing, _views_last_flush
+    # ভিউ শুধু মেমরি -> লোকাল delta (৫ মিনিটে batched,
+    # ৫০০ জমলেই আগেভাগে); Turso-তে view write নয়।
+    global _views_flushing, _views_last_flush, _views_pending_since
     if not _pending_view_ids:
         with _views_flush_lock:
             _views_flushing = False
         return
     _views_last_flush = time.time()
+    _views_pending_since = 0.0
     ids = list(_pending_view_ids)
     del _pending_view_ids[:len(ids)]
     counts = {}
@@ -3362,6 +3410,7 @@ def flush_pending_views():
     except Exception as exc:
         logger.warning("flush_pending_views local failed: %s", exc)
         _pending_view_ids[:0] = ids
+        _views_pending_since = time.time()
     finally:
         with _views_flush_lock:
             _views_flushing = False
@@ -3448,19 +3497,17 @@ def get_setting_cached_only(key, default=""):
 
 
 def set_setting(key, value):
-    conn = db_connect()
+    """Settings শুধু মেমরি + লোকাল ফাইলে (Turso নয়)।
+    পড়ার সময় Turso-র পুরনো মানের ওপরে লোকাল মান বসে।"""
     try:
-        conn.execute(
+        _local_execute(
             "INSERT INTO settings (key, value) VALUES (?, ?) "
             "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-            (key, value),
-        )
-        conn.commit()
-        if _settings_cache is not None:
-            _settings_cache[key] = value
-    finally:
-        conn.close()
-    # প্যানেলের বাটনে settings-এর মান দেখায় — cache নতুন করে বানাও।
+            (key, value))
+    except Exception as exc:
+        logger.warning("set_setting local failed: %s", exc)
+    if _settings_cache is not None:
+        _settings_cache[key] = value
     fn = globals().get("_invalidate_panel_cache")
     if fn:
         fn()
@@ -3496,22 +3543,9 @@ def _save_total_downloads_bg():
     _downloads_saved_at = time.time()
     _downloads_saved_value = _total_downloads
     value = str(_total_downloads)
-    def _run():
-        try:
-            conn = db_connect()
-            try:
-                conn.execute(
-                    "INSERT INTO settings (key, value) VALUES (?, ?) "
-                    "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-                    ("total_downloads", value))
-                conn.commit()
-            finally:
-                conn.close()
-            if _settings_cache is not None:
-                _settings_cache["total_downloads"] = value
-        except Exception as exc:
-            logger.warning("total_downloads save failed: %s", exc)
-    threading.Thread(target=_run, daemon=True).start()
+    threading.Thread(
+        target=set_setting, args=("total_downloads", value),
+        daemon=True).start()
 
 
 # ---------------- নতুন ভিডিও নোটিফিকেশন ----------------
@@ -6167,60 +6201,40 @@ _delete_claimed = set()  # একই কপি দুইবার মোছা�
 
 
 def record_pending_deletes(chat_id, message_ids, delete_at):
-    """এই চ্যাট মেসেজগুলো delete_at সময়ে মুছতে হবে বলে লিখে রাখো।"""
-    rows = [
-        (chat_id, int(message_id), float(delete_at))
-        for message_id in dict.fromkeys(message_ids)
-        if message_id
-    ]
+    """Pending-delete হিসাব শুধু লোকাল ফাইলে (Turso নয়)."""
+    rows = [(chat_id, int(m), float(delete_at))
+            for m in dict.fromkeys(message_ids) if m]
     if not rows:
         return
-    conn = db_connect()
     try:
-        placeholders = ",".join("(?, ?, ?)" for _ in rows)
-        params = [value for row in rows for value in row]
-        conn.execute(
-            "INSERT INTO pending_deletes (chat_id, message_id, delete_at) "
-            f"VALUES {placeholders} "
-            "ON CONFLICT(chat_id, message_id) "
-            "DO UPDATE SET delete_at = excluded.delete_at",
-            params,
-        )
-        conn.commit()
-        logger.debug(
-            "pending_deletes recorded: chat=%s count=%s delete_at=%s",
-            chat_id, len(rows), int(delete_at),
-        )
+        with _local_lock:
+            lc = _local_conn_get()
+            lc.executemany(
+                "INSERT INTO pending_deletes "
+                "(chat_id, message_id, delete_at) VALUES (?, ?, ?) "
+                "ON CONFLICT(chat_id, message_id) "
+                "DO UPDATE SET delete_at = excluded.delete_at", rows)
+            lc.commit()
     except Exception as exc:
         logger.warning("record_pending_deletes failed: %s", exc)
-    finally:
-        conn.close()
 
 
 def forget_pending_deletes(chat_id, message_ids):
-    """ডিলিট হয়ে যাওয়া মেসেজের হিসাব টেবিল থেকে সরিয়ে দাও।"""
-    rows = [
-        (chat_id, int(message_id))
-        for message_id in dict.fromkeys(message_ids)
-        if message_id
-    ]
-    if not rows:
+    ids = [int(m) for m in dict.fromkeys(message_ids) if m]
+    if not ids:
         return
-    conn = db_connect()
     try:
-        for k in range(0, len(rows), 100):
-            chunk = rows[k:k + 100]
-            placeholders = ",".join("?" for _ in chunk)
-            conn.execute(
-                "DELETE FROM pending_deletes "
-                f"WHERE chat_id = ? AND message_id IN ({placeholders})",
-                [chat_id] + [row[1] for row in chunk],
-            )
-        conn.commit()
+        with _local_lock:
+            lc = _local_conn_get()
+            for k in range(0, len(ids), 100):
+                chunk = ids[k:k + 100]
+                marks = ",".join("?" for _ in chunk)
+                lc.execute(
+                    "DELETE FROM pending_deletes WHERE chat_id = ? "
+                    f"AND message_id IN ({marks})", [chat_id] + chunk)
+            lc.commit()
     except Exception as exc:
         logger.warning("forget_pending_deletes failed: %s", exc)
-    finally:
-        conn.close()
 
 
 # ---- pending_deletes হিসাব পেছনে জমিয়ে একবারে লেখা ----
@@ -6249,60 +6263,37 @@ def _flush_pending_ops_once(limit=10000):
 
 
 def _flush_pending_ops_batch(ops):
-    if True:
-        _t0 = time.time()
-        final = {}  # (chat_id, message_id) -> delete_at or None(forget)
-        for op in ops:
-            if op[0] == "record":
-                for chat_id, message_id, delete_at in op[1]:
-                    final[(chat_id, message_id)] = delete_at
-            else:
-                _k, chat_id, ids = op
-                for message_id in ids:
-                    final[(chat_id, message_id)] = None
-        records = [(c, m, d) for (c, m), d in final.items() if d is not None]
-        forgets = [(c, m) for (c, m), d in final.items() if d is None]
-        try:
-            conn = db_connect()
-            try:
-                for k in range(0, len(records), 100):
-                    chunk = records[k:k + 100]
-                    marks = ",".join("(?, ?, ?)" for _ in chunk)
-                    flat = [v for row in chunk for v in row]
-                    conn.execute(
-                        "INSERT INTO pending_deletes "
-                        "(chat_id, message_id, delete_at) "
-                        f"VALUES {marks} "
-                        "ON CONFLICT(chat_id, message_id) "
-                        "DO UPDATE SET delete_at = excluded.delete_at",
-                        flat,
-                    )
-                conn.commit()  # round8: লম্বা transaction নয়
-                for k in range(0, len(forgets), 50):
-                    chunk = forgets[k:k + 50]
-                    marks = ",".join("(?, ?)" for _ in chunk)
-                    flat = [v for row in chunk for v in row]
-                    conn.execute(
-                        "DELETE FROM pending_deletes WHERE "
-                        f"(chat_id, message_id) IN ({marks})",
-                        flat,
-                    )
-                conn.commit()
-            finally:
-                conn.close()
-        except Exception as exc:
-            # লেখা ব্যর্থ হলে হিসাব ফেলে দেওয়া যাবে না — লাইনের
-            # সামনে ফিরিয়ে দাও, পরের চক্রে আবার চেষ্টা হবে।
-            # (আগে এখানে ops হারিয়ে যেত, কপি আর মুছত না।)
-            logger.warning("pending ops flush failed, will retry: %s", exc)
-            with _pending_ops_lock:
-                _pending_ops[:0] = ops
-            time.sleep(2.0)
-        _dt = time.time() - _t0
-        if _dt > 2:
-            logger.warning(
-                "periodic slow: pending-ops flush %s ops %.1fs",
-                len(ops), _dt)
+    _t0 = time.time(); final = {}
+    for op in ops:
+        if op[0] == "record":
+            for chat_id, message_id, delete_at in op[1]:
+                final[(chat_id, message_id)] = delete_at
+        else:
+            _k, chat_id, ids = op
+            for message_id in ids:
+                final[(chat_id, message_id)] = None
+    records = [(c, m, d) for (c, m), d in final.items() if d is not None]
+    forgets = [(c, m) for (c, m), d in final.items() if d is None]
+    try:
+        with _local_lock:
+            lc = _local_conn_get()
+            lc.executemany(
+                "INSERT INTO pending_deletes "
+                "(chat_id, message_id, delete_at) VALUES (?, ?, ?) "
+                "ON CONFLICT(chat_id, message_id) "
+                "DO UPDATE SET delete_at = excluded.delete_at", records)
+            lc.executemany(
+                "DELETE FROM pending_deletes "
+                "WHERE chat_id = ? AND message_id = ?", forgets)
+            lc.commit()
+    except Exception as exc:
+        logger.warning("pending ops flush failed, will retry: %s", exc)
+        with _pending_ops_lock:
+            _pending_ops[:0] = ops
+        time.sleep(2.0)
+    if time.time() - _t0 > 2:
+        logger.warning("periodic slow: pending-ops flush %s ops %.1fs",
+                       len(ops), time.time() - _t0)
 
 
 def _pending_ops_worker():
@@ -6387,21 +6378,15 @@ def get_due_pending_deletes(now=None):
 
 def get_pending_delete_count():
     global _last_known_pending_count, _last_known_pending_at
-    if (_last_known_pending_count is not None
-            and time.time() - _last_known_pending_at < 60):
-        return _last_known_pending_count
-    conn = db_connect()
     try:
-        row = conn.execute(
-            "SELECT COUNT(*) FROM pending_deletes").fetchone()
+        _flush_pending_ops_once()
+        row = _local_rows("SELECT COUNT(*) FROM pending_deletes")
+        _last_known_pending_count = int(row[0][0]) if row else 0
+        _last_known_pending_at = time.time()
+        return _last_known_pending_count
     except Exception:
         return (_last_known_pending_count
                 if _last_known_pending_count is not None else -1)
-    finally:
-        conn.close()
-    _last_known_pending_count = int(row[0]) if row else 0
-    _last_known_pending_at = time.time()
-    return _last_known_pending_count
 
 
 def _delete_is_permanent_failure(exc):
@@ -6586,10 +6571,6 @@ async def _sweep_pending_deletes_inner(bot, now=None):
         now = time.time()
     due = await asyncio.to_thread(get_due_pending_deletes, now)
     if not due:
-        try:
-            await asyncio.to_thread(flush_pending_views)
-        except Exception:
-            pass
         return 0
     logger.debug("pending_deletes sweep: %s due", len(due))
     by_chat = {}
@@ -6662,10 +6643,6 @@ async def _sweep_pending_deletes_inner(bot, now=None):
         sum(len(v) for v in too_old.values()),
         len(by_chat), time.time() - _t0,
     )
-    try:
-        await asyncio.to_thread(flush_pending_views)
-    except Exception:
-        pass
     return done
 
 
@@ -7952,6 +7929,10 @@ def _stats_counts():
     অজানা হলে _CacheNotReady।"""
     global _cached_user_count
     global _last_known_pending_count, _last_known_pending_at
+    try:
+        _flush_pending_ops_once()
+    except Exception:
+        pass
     prow = _local_rows("SELECT COUNT(*) FROM pending_deletes")
     pending_local = int(prow[0][0]) if prow else 0
     live = _live_user_count()
@@ -8532,19 +8513,12 @@ async def do_broadcast(bot, text):
         logger.warning("broadcast: %s send failure(s)", other_failed)
     if sent_refs:
         def _save_refs():
-            conn = db_connect()
-            try:
-                for i in range(0, len(sent_refs), 100):
-                    chunk = sent_refs[i:i + 100]
-                    marks = ",".join("(?, ?, ?)" for _ in chunk)
-                    flat = [v for row in chunk for v in row]
-                    conn.execute(
-                        f"INSERT INTO broadcast_messages VALUES {marks}",
-                        tuple(flat),
-                    )
-                conn.commit()
-            finally:
-                conn.close()
+            with _local_lock:
+                lc = _local_conn_get()
+                lc.executemany(
+                    "INSERT INTO broadcast_messages VALUES (?, ?, ?)",
+                    sent_refs)
+                lc.commit()
         try:
             await asyncio.to_thread(_save_refs)
         except Exception as exc:
@@ -8555,20 +8529,14 @@ async def do_broadcast(bot, text):
 async def delete_last_broadcast(bot):
     """শেষ broadcast-এর সব মেসেজ সবার চ্যাট থেকে ডিলিট করো।"""
     def _load():
-        conn = db_connect()
-        try:
-            row = conn.execute(
-                "SELECT MAX(batch_id) FROM broadcast_messages"
-            ).fetchone()
-            if not row or row[0] is None:
-                return None, []
-            refs = conn.execute(
-                "SELECT chat_id, message_id FROM broadcast_messages "
-                "WHERE batch_id = ?", (row[0],),
-            ).fetchall()
-            return row[0], refs
-        finally:
-            conn.close()
+        row = _local_rows(
+            "SELECT MAX(batch_id) FROM broadcast_messages")
+        if not row or row[0][0] is None:
+            return None, []
+        refs = _local_rows(
+            "SELECT chat_id, message_id FROM broadcast_messages "
+            "WHERE batch_id = ?", (row[0][0],))
+        return row[0][0], refs
 
     batch_id, refs = await asyncio.to_thread(_load)
     if not refs:
@@ -8607,30 +8575,20 @@ async def delete_last_broadcast(bot):
     )
 
     def _clear():
-        # শুধু যেগুলো সত্যিই মোছা হয়েছে সেগুলোর হিসাব সরাও;
-        # ব্যর্থগুলো থেকে যাক যাতে আবার চাপলে চেষ্টা হয়।
-        conn = db_connect()
-        try:
+        with _local_lock:
+            lc = _local_conn_get()
             if not failed_refs:
-                conn.execute(
+                lc.execute(
                     "DELETE FROM broadcast_messages WHERE batch_id = ?",
-                    (batch_id,),
-                )
+                    (batch_id,))
             else:
                 keep = set(failed_refs)
                 gone = [r for r in refs if (r[0], r[1]) not in keep]
-                for i in range(0, len(gone), 50):
-                    chunk = gone[i:i + 50]
-                    marks = ",".join("(?, ?)" for _ in chunk)
-                    flat = [v for row in chunk for v in row]
-                    conn.execute(
-                        "DELETE FROM broadcast_messages WHERE "
-                        f"batch_id = ? AND (chat_id, message_id) IN ({marks})",
-                        [batch_id] + flat,
-                    )
-            conn.commit()
-        finally:
-            conn.close()
+                lc.executemany(
+                    "DELETE FROM broadcast_messages WHERE "
+                    "batch_id = ? AND chat_id = ? AND message_id = ?",
+                    [(batch_id, c, m) for c, m in gone])
+            lc.commit()
 
     try:
         await asyncio.to_thread(_clear)
@@ -9496,12 +9454,14 @@ async def cmd_importusers(update: Update, context: ContextTypes.DEFAULT_TYPE):
             unique_ids = list(dict.fromkeys(
                 int(i) for i in ids if int(i) > 0))
             known_before = set(_union_user_ids(_user_ids_cache or []))
+            to_write = [i for i in unique_ids if not (
+                _turso_user_ids_loaded and i in _turso_user_ids)]
             conn = db_connect()
             try:
                 # ১০০ জন করে batch; write-blocked থাকলে
                 # local queue-তে যাবে, লেখা ফিরলে sync হবে।
-                for i in range(0, len(unique_ids), 100):
-                    chunk = unique_ids[i:i + 100]
+                for i in range(0, len(to_write), 100):
+                    chunk = to_write[i:i + 100]
                     marks = ",".join("( ? )" for _ in chunk)
                     conn.execute(
                         f"INSERT OR IGNORE INTO users (user_id) VALUES {marks}",
