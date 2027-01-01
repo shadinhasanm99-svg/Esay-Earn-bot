@@ -338,6 +338,21 @@ _upload_worker_task = None
 _upload_jobs_by_unique = {}     # file_unique_id -> queue-তে থাকা job
 _upload_pending = 0             # queue + চলমান batch মিলিয়ে
 _upload_active = 0
+# Upload hang fix (2027-01-01): একটাই Turso স্লটের লক বা
+# libsql call অনির্দিষ্টকাল ঝুললে (07:37 batch start-এর পর
+# আর কোনো save/confirm log আসেনি, পেছনে queue জমেছিল)
+# একটা batch পুরো upload queue আটকে রাখত। এখন save-এর
+# সময় বাঁধা: timeout হলে লোকাল queue-তে save করে confirm
+# যায়, worker পরের batch-এ এগোয়। ঝুলে থাকা থ্রেড পরে
+# শেষ হলেও file_unique_id dedupe-এ duplicate/count বাড়ে না।
+UPLOAD_SAVE_TIMEOUT = 45        # Turso batch save-এর সর্বোচ্চ অপেক্ষা
+UPLOAD_LOCAL_SAVE_TIMEOUT = 30  # লোকাল fallback save-এর সর্বোচ্চ অপেক্ষা
+UPLOAD_CONFIRM_TIMEOUT = 60     # confirm+cleanup-এর সর্বোচ্চ অপেক্ষা
+
+
+class _UploadSaveTimeout(Exception):
+    """Save + লোকাল fallback দুটোই timeout — retry নয়,
+    ব্যর্থ জানিয়ে worker পরের batch-এ যাবে।"""
 
 
 def _get_upload_queue():
@@ -3141,6 +3156,12 @@ def _insert_videos_chunk(items, todo, now, results):
             raise RuntimeError("turso lost mid-save: cache not updated")
         if new_rows:
             if _videos_cache is not None:
+                # একই unique আগেই cache-এ থাকলে (যেমন save
+                # timeout-এর পর লোকাল fallback আগে শেষ হয়েছে,
+                # ঝুলে থাকা Turso থ্রেড পরে এলো) আবার ঢোকালে
+                # একই ভিডিও দুইবার গণনা হতো।
+                new_rows = [r for r in new_rows
+                            if not r[5] or r[5] not in _video_unique]
                 new_rows.sort(key=lambda r: r[0], reverse=True)
                 _videos_cache[:0] = new_rows
                 _rebuild_video_index()
@@ -7753,6 +7774,10 @@ async def _upload_worker():
                 try:
                     await _save_upload_batch(batch)
                     break
+                except _UploadSaveTimeout:
+                    # Save+fallback দুটোই ঝুলেছে — আবার চেষ্টা
+                    # মানে আরো ঝুলে থাকা থ্রেড + queue আটকানো।
+                    raise
                 except Exception:
                     if _attempt == 5:
                         raise
@@ -7777,12 +7802,14 @@ async def _upload_worker():
                 by_chat.setdefault(job["chat_id"], job)
             for job in by_chat.values():
                 try:
-                    await job["bot"].send_message(
-                        chat_id=job["chat_id"],
-                        text=(
-                            f"📥 পেয়েছি {len(batch)}টা · ✅ নতুন সেভ "
-                            f"0টা · ❌ ব্যর্থ {len(batch)}টা\n"
-                            "❌ ভিডিও আপলোড হয়নি — আবার share দাও।"))
+                    await asyncio.wait_for(
+                        job["bot"].send_message(
+                            chat_id=job["chat_id"],
+                            text=(
+                                f"📥 পেয়েছি {len(batch)}টা · ✅ নতুন সেভ "
+                                f"0টা · ❌ ব্যর্থ {len(batch)}টা\n"
+                                "❌ ভিডিও আপলোড হয়নি — আবার share দাও।")),
+                        timeout=UPLOAD_CONFIRM_TIMEOUT)
                 except Exception:
                     pass
         finally:
@@ -7806,7 +7833,30 @@ async def _save_upload_batch(batch):
                "file_size": j.get("file_size"),
                "thumb_file_id": j.get("thumb_file_id") or ""})
              for j in batch]
-    results = await asyncio.to_thread(add_videos_batch, items)
+    try:
+        results = await asyncio.wait_for(
+            asyncio.to_thread(add_videos_batch, items),
+            timeout=UPLOAD_SAVE_TIMEOUT)
+    except asyncio.TimeoutError:
+        # Turso save ঝুলে আছে (স্লট লক/libsql call-এ timeout
+        # নেই)। থ্রেডটা মারা যায় না, কিন্তু worker আটকে থাকবে
+        # না: লোকাল queue-তে save করে confirm পাঠাও — লেখা/
+        # কানেকশন ফিরলে sync হবে। ঝুলে থাকা থ্রেড পরে শেষ
+        # হলে unique dedupe-এ একই ভিডিও দুইবার গণনা হবে না।
+        logger.warning(
+            "upload batch save timeout %ss — local queue fallback "
+            "(jobs=%s)", UPLOAD_SAVE_TIMEOUT, len(batch))
+        try:
+            results = await asyncio.wait_for(
+                asyncio.to_thread(_add_videos_local, items),
+                timeout=UPLOAD_LOCAL_SAVE_TIMEOUT)
+        except asyncio.TimeoutError:
+            logger.warning(
+                "upload batch local save timeout %ss — batch "
+                "failed, worker next batch-e jabe (jobs=%s)",
+                UPLOAD_LOCAL_SAVE_TIMEOUT, len(batch))
+            raise _UploadSaveTimeout(
+                "upload save + local fallback timeout")
     saved_new = sum(1 for _vid, _t, is_new in results if is_new)
     received = len(batch) + sum(len(j["extras"]) for j in batch)
     logger.info(
@@ -7863,9 +7913,20 @@ async def _save_upload_batch(batch):
                     "এটা দেখতে পারবে।\n"
                     "নাম বদলাতে বা ডিলিট করতে ⚙️ অ্যাডমিন প্যানেল → "
                     "🎬 ভিডিও ম্যানেজ।" + notify_note)
-            await _confirm_and_delete_upload(
-                bot, chat_id, message_ids, text,
-                reply_markup=main_menu(job["user_id"]))
+            try:
+                await asyncio.wait_for(
+                    _confirm_and_delete_upload(
+                        bot, chat_id, message_ids, text,
+                        reply_markup=main_menu(job["user_id"])),
+                    timeout=UPLOAD_CONFIRM_TIMEOUT)
+            except asyncio.TimeoutError:
+                # Save হয়ে গেছে; confirm/cleanup ঝুললে worker
+                # আটকাবে না। Original-এর safety-net pending
+                # delete রয়ে গেছে — sweeper পরে মুছবে।
+                logger.warning(
+                    "upload confirm timeout %ss chat=%s — worker "
+                    "next batch-e jabe", UPLOAD_CONFIRM_TIMEOUT,
+                    chat_id)
             continue
         lines = [
             f"📥 পেয়েছি {len(entries)}টা · ✅ নতুন সেভ "
@@ -7887,7 +7948,9 @@ async def _save_upload_batch(batch):
             sent = False
             for attempt in range(3):
                 try:
-                    await bot.send_message(chat_id=chat_id, text=text)
+                    await asyncio.wait_for(
+                        bot.send_message(chat_id=chat_id, text=text),
+                        timeout=UPLOAD_CONFIRM_TIMEOUT)
                     sent = True
                     break
                 except Exception as exc:
@@ -7899,9 +7962,18 @@ async def _save_upload_batch(batch):
                 "upload confirm %s: chat=%s group messages=%s",
                 "sent" if sent else "FAILED", chat_id, len(message_ids))
         else:
-            await _confirm_and_delete_upload(
-                bot, chat_id, message_ids, text,
-                reply_markup=main_menu(entries[0][0]["user_id"]))
+            try:
+                await asyncio.wait_for(
+                    _confirm_and_delete_upload(
+                        bot, chat_id, message_ids, text,
+                        reply_markup=main_menu(
+                            entries[0][0]["user_id"])),
+                    timeout=UPLOAD_CONFIRM_TIMEOUT)
+            except asyncio.TimeoutError:
+                logger.warning(
+                    "upload confirm timeout %ss chat=%s — worker "
+                    "next batch-e jabe", UPLOAD_CONFIRM_TIMEOUT,
+                    chat_id)
 
 # ---------------- অ্যাডমিন প্যানেল ----------------
 
